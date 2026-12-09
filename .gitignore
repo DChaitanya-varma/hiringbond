@@ -1,0 +1,28 @@
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+
+# Local data and uploads
+*.db
+*.sqlite
+*.sqlite3
+backend/uploads/
+
+# Python
+**/.venv/
+**/__pycache__/
+**/.pytest_cache/
+*.py[cod]
+
+# Frontend
+**/node_modules/
+**/dist/
+frontend/tsconfig.tsbuildinfo
+
+# Editor and OS files
+.DS_Store
+Thumbs.db
