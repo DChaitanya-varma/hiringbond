@@ -45,6 +45,16 @@ class LoginRequest(BaseModel):
     password: str
 
 
+class ForgotPasswordRequest(BaseModel):
+    email: EmailStr
+
+
+class ResetPasswordRequest(BaseModel):
+    email: EmailStr
+    code: str = Field(min_length=6, max_length=64)
+    new_password: str = Field(min_length=6, max_length=128)
+
+
 class PaymentCompleteRequest(BaseModel):
     simulated_upi_ref: str | None = None
 
@@ -74,6 +84,7 @@ class JobCreateRequest(BaseModel):
     job_role: str = Field(min_length=2, max_length=120)
     deposit_amount_inr: int = Field(default=2000, ge=0, le=100000)
     response_buffer_hours: int = Field(default=72, ge=1, le=720)
+    min_ats_score: int = Field(default=0, ge=0, le=100)
     client_workspace: str = ""
 
 
@@ -98,6 +109,7 @@ class JobUpdateRequest(BaseModel):
     job_role: str | None = None
     deposit_amount_inr: int | None = None
     response_buffer_hours: int | None = None
+    min_ats_score: int | None = Field(default=None, ge=0, le=100)
 
 
 class ApplyJobRequest(BaseModel):
@@ -111,9 +123,13 @@ class StageUpdateRequest(BaseModel):
 
 
 class WithdrawApplicationRequest(BaseModel):
-    reason: str = Field(min_length=4, max_length=200)
-    proof_text: str = Field(min_length=10)
+    reason: str = Field(min_length=3, max_length=200)
+    proof_text: str = Field(min_length=5, max_length=2000)
     proof_document_url: str = ""
+
+
+class WithdrawalContextRequest(BaseModel):
+    company_context: str = Field(min_length=3, max_length=1500)
 
 
 class WithdrawalDecisionRequest(BaseModel):
@@ -123,12 +139,30 @@ class WithdrawalDecisionRequest(BaseModel):
 
 class InterviewCreateRequest(BaseModel):
     application_id: int
-    round_type: str = Field(pattern="^(Assessment|Technical Interview|HR Interview)$")
+    round_type: str = Field(pattern="^(Technical Interview|HR Interview)$")
+    interview_mode: str = Field(default="online", pattern="^(online|offline)$")
     scheduled_at: datetime
     duration_minutes: int = Field(default=45, ge=15, le=240)
     meeting_link_or_location: str = Field(min_length=3, max_length=300)
     interviewer_name: str = "Hiring Panel"
     notes: str = ""
+
+
+class InterviewRespondRequest(BaseModel):
+    candidate_response: str = Field(pattern="^(confirmed|reschedule_requested)$")
+    reschedule_reason: str = ""
+
+
+class InterviewUpdateRequest(BaseModel):
+    scheduled_at: datetime | None = None
+    duration_minutes: int | None = Field(default=None, ge=15, le=240)
+    interview_mode: str | None = Field(default=None, pattern="^(online|offline)$")
+    meeting_link_or_location: str | None = None
+    interviewer_name: str | None = None
+    notes: str | None = None
+    status: str | None = Field(default=None, pattern="^(scheduled|completed|cancelled|rescheduled)$")
+    feedback: str | None = None
+    interview_score: int | None = Field(default=None, ge=1, le=10)
 
 
 class CandidateProfileUpdateRequest(BaseModel):
@@ -151,6 +185,8 @@ class CandidateProfileUpdateRequest(BaseModel):
     projects: list[dict[str, Any]] | None = None
     work_history: list[dict[str, Any]] | None = None
     discoverable: bool | None = None
+    photo_url: str | None = None
+    ai_consent: bool | None = None
 
 
 class CompanyProfileUpdateRequest(BaseModel):
@@ -191,6 +227,37 @@ class AIJobDescRequest(BaseModel):
 
 class AIResumeEnhanceRequest(BaseModel):
     target_role: str = ""
+    external_ai_consent: bool = False
+
+
+class EliteInterviewPrepRequest(BaseModel):
+    job_id: int
+    round_type: str = Field(default="Technical Interview", pattern="^(Technical Interview|HR Interview)$")
+    external_ai_consent: bool = False
+
+
+class EliteInterviewAnswerRequest(BaseModel):
+    job_id: int
+    round_type: str = Field(default="Technical Interview", pattern="^(Technical Interview|HR Interview)$")
+    question: str = Field(min_length=5, max_length=1000)
+    candidate_answer: str = Field(min_length=5, max_length=4000)
+    external_ai_consent: bool = False
+
+
+class MawaAiChatRequest(BaseModel):
+    job_id: int | None = None
+    question: str = Field(min_length=2, max_length=1500)
+    chat_history: list[dict[str, str]] = Field(default_factory=list)
+    external_ai_consent: bool = False
+
+
+class AdminArticleDraftRequest(BaseModel):
+    topic: str = Field(min_length=3, max_length=200)
+    category: str = "Hiring Insights"
+
+
+class SearchHistoryRequest(BaseModel):
+    keyword: str = Field(min_length=1, max_length=120)
 
 
 class ArticleCreateRequest(BaseModel):
@@ -212,6 +279,10 @@ class VerifyCandidateRequest(BaseModel):
 
 class CandidateVerificationRequest(BaseModel):
     evidence: str = Field(min_length=10, max_length=2000)
+
+
+class VerifyEmailOtpRequest(BaseModel):
+    code: str = Field(min_length=6, max_length=12)
 
 
 class ResumeVersionCreateRequest(BaseModel):

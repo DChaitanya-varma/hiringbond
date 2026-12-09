@@ -1,13 +1,16 @@
 from datetime import datetime, timedelta, timezone
+from urllib.parse import quote_plus
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.core.database import get_db
 from app.core.security import get_current_user, require_roles
 from app.models.entities import (
     Application,
+    CandidateProfile,
     DepositEscrow,
     JobPosting,
+    PaymentOrder,
     User,
     WithdrawalRequest,
 )
@@ -60,15 +63,26 @@ def serialize_application(app: Application, include_candidate: bool = True) -> d
             if esc
             else None
         ),
+        "has_completed_interview": any(iv.status == "completed" for iv in app.interviews),
         "interviews": [
             {
                 "id": iv.id,
                 "round_type": iv.round_type,
+                "interview_mode": getattr(iv, "interview_mode", "online") or "online",
+                "maps_url": (
+                    f"https://www.google.com/maps/search/?api=1&query={quote_plus(iv.meeting_link_or_location)}"
+                    if (getattr(iv, "interview_mode", "online") or "online") == "offline"
+                    and iv.meeting_link_or_location
+                    else ""
+                ),
                 "scheduled_at": iv.scheduled_at,
                 "duration_minutes": iv.duration_minutes,
                 "meeting_link_or_location": iv.meeting_link_or_location,
                 "interviewer_name": iv.interviewer_name,
                 "status": iv.status,
+                "candidate_response": getattr(iv, "candidate_response", "pending"),
+                "feedback": getattr(iv, "feedback", ""),
+                "interview_score": getattr(iv, "interview_score", None),
             }
             for iv in app.interviews
         ],
@@ -110,25 +124,62 @@ def apply_to_job(
         .first()
     )
     if existing:
+        if existing.status == "Pending Payment" and job.deposit_amount_inr > 0:
+            pending_order = (
+                db.query(PaymentOrder)
+                .filter(
+                    PaymentOrder.purpose == "job_deposit",
+                    PaymentOrder.reference_id == existing.id,
+                    PaymentOrder.status == "pending",
+                )
+                .order_by(PaymentOrder.id.desc())
+                .first()
+            )
+            if not pending_order:
+                pending_order = create_qr_payment_order(
+                    db,
+                    user=current_user,
+                    purpose="job_deposit",
+                    reference_id=existing.id,
+                    amount_inr=job.deposit_amount_inr,
+                    metadata={"job_title": job.title, "company_name": job.company.company_name},
+                )
+                db.commit()
+            return {
+                "application": serialize_application(existing, include_candidate=False),
+                "requires_deposit_qr": True,
+                "resumed_pending_payment": True,
+                "payment_order": {
+                    "order_code": pending_order.order_code,
+                    "amount_inr": pending_order.amount_inr,
+                    "qr_payload": pending_order.qr_payload,
+                    "status": pending_order.status,
+                },
+            }
         raise HTTPException(status_code=409, detail="You have already applied to this job")
 
     match = compute_candidate_match(candidate, job)
     now = datetime.now(timezone.utc)
     deadline = now + timedelta(hours=job.response_buffer_hours)
+    initial_status = "Pending Payment" if job.deposit_amount_inr > 0 else "Applied"
 
     application = Application(
         job_id=job.id,
         candidate_id=candidate.id,
-        status="Applied",
+        status=initial_status,
         cover_note=body.cover_note.strip(),
         resume_url=body.resume_url.strip() or candidate.resume_url,
         ai_match_score=match["score"],
         ai_match_summary=match["summary"],
         stage_history=[
             {
-                "stage": "Applied",
+                "stage": initial_status,
                 "actor_role": "candidate",
-                "note": f"Applied (AI Fit Score: {match['score']}%)",
+                "note": (
+                    f"Application created; awaiting simulated deposit payment (INR {job.deposit_amount_inr})"
+                    if job.deposit_amount_inr > 0
+                    else f"Applied (AI Fit Score: {match['score']}%)"
+                ),
                 "timestamp": now.isoformat(),
             }
         ],
@@ -158,21 +209,23 @@ def apply_to_job(
             escrow_status="pending_payment",
         )
         db.add(escrow)
-
-    dispatch_workflow_email(
-        db,
-        recipient_email=job.company.user.email,
-        recipient_user_id=job.company.user_id,
-        subject=f"New Applicant ({match['score']}% AI Match): {current_user.full_name} for {job.title}",
-        body_text=(
-            f"Candidate {current_user.full_name} applied to '{job.title}'.\n"
-            f"AI Match Summary: {match['summary']}\n"
-            f"Response Buffer SLA: {job.response_buffer_hours} hours."
-        ),
-        event_type="new_application",
-        notification_title=f"New Applicant for {job.title}",
-        link_path="/dashboard",
-    )
+    else:
+        dispatch_workflow_email(
+            db,
+            recipient_email=job.company.user.email,
+            recipient_user_id=job.company.user_id,
+            subject=f"New Applicant ({match['score']}% AI Match): {current_user.full_name} for {job.title}",
+            body_text=(
+                f"Candidate {current_user.full_name} applied to '{job.title}'.\n"
+                f"AI Match Summary: {match['summary']}\n"
+                f"Response Buffer SLA: {job.response_buffer_hours} hours."
+            ),
+            event_type="new_application",
+            notification_title=f"New Applicant for {job.title}",
+            link_path=f"/candidates/{candidate.slug}",
+            related_type="candidate",
+            related_id=candidate.id,
+        )
     db.commit()
     db.refresh(application)
 
@@ -250,7 +303,12 @@ def list_job_applicants(
 
     apps = (
         db.query(Application)
-        .filter(Application.job_id == job_id)
+        .options(
+            joinedload(Application.candidate).joinedload(CandidateProfile.user),
+            joinedload(Application.escrow),
+            joinedload(Application.interviews),
+        )
+        .filter(Application.job_id == job_id, Application.status != "Pending Payment")
         .order_by(Application.ai_match_score.desc(), Application.created_at.desc())
         .all()
     )
@@ -282,6 +340,71 @@ def update_application_stage(
     return serialize_application(app)
 
 
+@router.post("/{application_id}/mark-reviewed")
+def mark_application_under_review(
+    application_id: int,
+    current_user: User = Depends(require_roles("recruiter", "admin")),
+    db: Session = Depends(get_db),
+):
+    """Automatically moves Applied -> Under Review when the company reviews the candidate showcase page."""
+    app = db.query(Application).filter(Application.id == application_id).first()
+    if not app:
+        raise HTTPException(status_code=404, detail="Application not found")
+    if current_user.role != "admin":
+        comp = get_user_company(db, current_user)
+        if not comp or app.job.company_id != comp.id:
+            raise HTTPException(status_code=403, detail="Cannot review another company's applicant")
+
+    updated = False
+    if app.status == "Applied":
+        advance_application_stage(
+            db,
+            app,
+            new_stage="Under Review",
+            actor_role=current_user.role,
+            note="Company automatically completed Under Review after inspecting candidate resume, projects, and skills.",
+        )
+        db.commit()
+        db.refresh(app)
+        updated = True
+    return {"updated": updated, "application": serialize_application(app)}
+
+
+@router.post("/candidate/{candidate_id}/mark-reviewed")
+def mark_candidate_applications_under_review(
+    candidate_id: int,
+    current_user: User = Depends(require_roles("recruiter")),
+    db: Session = Depends(get_db),
+):
+    """Automatically marks matching Applied applications for this candidate & company as Under Review."""
+    comp = get_user_company(db, current_user)
+    if not comp:
+        return {"updated_count": 0, "updated_application_ids": []}
+    apps = (
+        db.query(Application)
+        .join(JobPosting, Application.job_id == JobPosting.id)
+        .filter(
+            Application.candidate_id == candidate_id,
+            JobPosting.company_id == comp.id,
+            Application.status == "Applied",
+        )
+        .all()
+    )
+    updated_ids = []
+    for app in apps:
+        advance_application_stage(
+            db,
+            app,
+            new_stage="Under Review",
+            actor_role=current_user.role,
+            note="Company reviewed candidate resume, projects, and skills showcase.",
+        )
+        updated_ids.append(app.id)
+    if updated_ids:
+        db.commit()
+    return {"updated_count": len(updated_ids), "updated_application_ids": updated_ids}
+
+
 @router.post("/{application_id}/withdraw")
 def withdraw_application(
     application_id: int,
@@ -309,6 +432,7 @@ def withdraw_application(
         application_status=app.status,
         hours_since_last_action=hours_elapsed,
         response_buffer_hours=app.job.response_buffer_hours,
+        use_external_gemini=bool(current_user.candidate_profile and current_user.candidate_profile.ai_consent),
     )
 
     req = WithdrawalRequest(
@@ -317,7 +441,7 @@ def withdraw_application(
         reason=body.reason.strip(),
         proof_text=body.proof_text.strip(),
         proof_document_url=body.proof_document_url.strip(),
-        status="approved" if ai_eval["recommendation"] == "APPROVE_REFUND" else "pending",
+        status="pending",  # Admin final decision required; AI assists only
         ai_evaluation=ai_eval,
     )
     db.add(req)
@@ -327,21 +451,50 @@ def withdraw_application(
         app,
         new_stage="Withdrawn",
         actor_role="candidate",
-        note=f"Withdrawn: {body.reason}",
+        note=f"Withdrawal submitted with proof (Pending Admin Review): {body.reason}",
     )
 
     if app.escrow and app.escrow.escrow_status == "held":
-        if ai_eval["recommendation"] == "APPROVE_REFUND":
-            refund_escrow(
-                db,
-                app.escrow,
-                reason=f"Withdrawal approved ({ai_eval['rationale']})",
-                trigger_rule=ai_eval["rule_matched"],
-                ai_eval=ai_eval,
-            )
-        else:
-            app.escrow.escrow_status = "refund_requested"
-            app.escrow.ai_refund_evaluation = ai_eval
+        app.escrow.escrow_status = "refund_requested"
+        app.escrow.ai_refund_evaluation = ai_eval
+
+    # Notify relevant company so they can provide context
+    dispatch_workflow_email(
+        db,
+        recipient_email=app.job.company.user.email,
+        recipient_user_id=app.job.company.user_id,
+        subject=f"Withdrawal Proof Submitted: {current_user.full_name} ({app.job.title})",
+        body_text=(
+            f"{current_user.full_name} requested withdrawal with proof for '{app.job.title}'.\n"
+            f"Reason: {body.reason}\nAI Recommendation: {ai_eval['recommendation']}\n"
+            "You may add company context from your Hiring Dashboard before Admin makes the final refund decision."
+        ),
+        event_type="withdrawal_submitted",
+        notification_title=f"Withdrawal Proof: {app.job.title}",
+        link_path="/dashboard",
+        related_type="withdrawal",
+        related_id=req.id,
+    )
+
+    # Notify all Admins for final decision
+    admins = db.query(User).filter(User.role == "admin", User.is_active.is_(True)).all()
+    for adm in admins:
+        dispatch_workflow_email(
+            db,
+            recipient_email=adm.email,
+            recipient_user_id=adm.id,
+            subject=f"Admin Review Needed: Withdrawal Proof #{app.id} ({app.job.title})",
+            body_text=(
+                f"Candidate {current_user.full_name} submitted withdrawal proof for '{app.job.title}' "
+                f"at {app.job.company.company_name}.\nReason: {body.reason}\nProof: {body.proof_text}\n"
+                f"AI Assessment: {ai_eval['recommendation']} ({ai_eval['rationale']})"
+            ),
+            event_type="withdrawal_admin_review",
+            notification_title="Withdrawal Proof Pending Admin Decision",
+            link_path="/dashboard",
+            related_type="withdrawal",
+            related_id=req.id,
+        )
 
     db.commit()
     db.refresh(app)

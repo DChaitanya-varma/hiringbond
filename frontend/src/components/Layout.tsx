@@ -2,6 +2,7 @@ import React from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { Bell, ChevronRight, Coins, Compass, LogOut, ShieldCheck } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
+import { MawaAiWidget } from "./MawaAiWidget";
 import { OutboxDrawer } from "./OutboxDrawer";
 
 export function Layout({
@@ -190,6 +191,7 @@ export function Layout({
       </footer>
 
       <OutboxDrawer />
+      <MawaAiWidget />
     </div>
   );
 }

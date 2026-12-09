@@ -1,10 +1,13 @@
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.core.database import get_db
 from app.core.security import get_current_user, get_current_user_optional, require_roles
-from app.models.entities import CandidateProfile, CompanyProfile, JobPosting, MembershipPlan, User
+from app.models.entities import CandidateProfile, CompanyProfile, JobPosting, User
 from app.routers.jobs import serialize_job
+from app.schemas.common import SearchHistoryRequest
+from app.services.ai_service import compute_candidate_match
+from app.services.workflow_service import get_user_company
 
 
 router = APIRouter(prefix="/directories", tags=["Dual Directories & Custom Filters"])
@@ -74,6 +77,8 @@ def _serialize_candidate_card(c: CandidateProfile) -> dict:
         "verification_status": c.verification_status,
         "verification_evidence": c.verification_evidence,
         "discoverable": c.discoverable,
+        "photo_url": c.photo_url,
+        "projects": c.projects,
         "membership_tier_slug": c.membership_tier_slug,
         "is_featured": c.is_featured,
         "completion_score": c.completion_score,
@@ -85,13 +90,22 @@ def get_homepage_showcase(
     current_user: User | None = Depends(get_current_user_optional),
     db: Session = Depends(get_db),
 ):
-    open_jobs = db.query(JobPosting).filter(JobPosting.status == "open").order_by(JobPosting.created_at.desc()).all()
-    recommended_jobs = [serialize_job(j) for j in open_jobs if j.is_recommended][:6] or [serialize_job(j) for j in open_jobs[:6]]
+    is_recruiter = bool(current_user and current_user.role == "recruiter")
+    open_jobs = (
+        db.query(JobPosting)
+        .options(joinedload(JobPosting.company))
+        .filter(JobPosting.status == "open")
+        .order_by(JobPosting.created_at.desc())
+        .all()
+    )
 
-    # Role isolation on homepage showcase:
-    # Recruiters must not see other recruiters/companies; Candidates must not browse candidate directory
+    # Role isolation: Recruiters cannot see other companies' jobs or featured companies
+    recommended_jobs = []
+    if not is_recruiter:
+        recommended_jobs = [serialize_job(j) for j in open_jobs if j.is_recommended][:6] or [serialize_job(j) for j in open_jobs[:6]]
+
     featured_companies = []
-    if not current_user or current_user.role != "recruiter":
+    if not is_recruiter:
         companies = (
             db.query(CompanyProfile)
             .filter(CompanyProfile.is_featured.is_(True))
@@ -104,23 +118,42 @@ def get_homepage_showcase(
     if not current_user or current_user.role in ("recruiter", "admin"):
         candidates = (
             db.query(CandidateProfile)
-            .filter(CandidateProfile.is_featured.is_(True))
-            .order_by(CandidateProfile.is_verified.desc(), CandidateProfile.id.asc())
+            .options(joinedload(CandidateProfile.user))
+            .filter(CandidateProfile.discoverable.is_(True), CandidateProfile.is_featured.is_(True))
+            .order_by(CandidateProfile.completion_score.desc(), CandidateProfile.id.asc())
+            .limit(10)
             .all()
         )
         featured_candidates = [_serialize_candidate_card(c) for c in candidates]
 
     return {
         "stats": {
-            "open_jobs": len(open_jobs),
-            "verified_companies": db.query(CompanyProfile).filter(CompanyProfile.is_verified.is_(True)).count(),
+            "open_jobs": len(open_jobs) if not is_recruiter else sum(1 for j in open_jobs if current_user and j.company_id == (get_user_company(db, current_user).id if get_user_company(db, current_user) else -1)),
+            "verified_companies": 0 if is_recruiter else db.query(CompanyProfile).filter(CompanyProfile.is_verified.is_(True)).count(),
             "verified_candidates": db.query(CandidateProfile).filter(CandidateProfile.is_verified.is_(True)).count(),
         },
         "featured_companies": featured_companies,
         "featured_candidates": featured_candidates,
         "recommended_jobs": recommended_jobs,
-        "popular_categories": _build_category_hierarchy(open_jobs),
+        "popular_categories": [] if is_recruiter else _build_category_hierarchy(open_jobs),
     }
+
+
+@router.post("/search-history")
+def save_candidate_search_history(
+    body: SearchHistoryRequest,
+    current_user: User = Depends(require_roles("candidate")),
+    db: Session = Depends(get_db),
+):
+    profile = current_user.candidate_profile
+    if not profile:
+        return {"saved": False}
+    kw = body.keyword.strip()
+    hist = list(profile.search_history or [])
+    if kw and kw not in hist:
+        profile.search_history = ([kw] + hist)[:10]
+        db.commit()
+    return {"saved": True, "search_history": profile.search_history}
 
 
 @router.get("/jobs")
@@ -136,17 +169,40 @@ def search_jobs_directory(
     experience_level: str | None = None,
     min_salary: int | None = None,
     max_deposit: int | None = None,
+    page: int = 1,
+    page_size: int = 25,
     current_user: User | None = Depends(get_current_user_optional),
     db: Session = Depends(get_db),
 ):
-    jobs = db.query(JobPosting).filter(JobPosting.status == "open").order_by(JobPosting.created_at.desc()).all()
+    if current_user and current_user.role == "recruiter":
+        raise HTTPException(
+            status_code=403,
+            detail="Role isolation enforced: Recruiters cannot browse other companies' job postings.",
+        )
 
-    if keyword and current_user and current_user.role == "candidate" and current_user.candidate_profile:
-        hist = list(current_user.candidate_profile.search_history or [])
-        if keyword.strip() and keyword.strip() not in hist:
-            hist = ([keyword.strip()] + hist)[:10]
-            current_user.candidate_profile.search_history = hist
-            db.commit()
+    query = (
+        db.query(JobPosting)
+        .options(joinedload(JobPosting.company))
+        .filter(JobPosting.status == "open")
+    )
+    if industry:
+        query = query.filter(JobPosting.industry.ilike(industry.strip()))
+    if department:
+        query = query.filter(JobPosting.department.ilike(department.strip()))
+    if location:
+        query = query.filter(JobPosting.location.ilike(f"%{location.strip()}%"))
+    if work_mode:
+        query = query.filter(JobPosting.work_mode.ilike(work_mode.strip()))
+    if employment_type:
+        query = query.filter(JobPosting.employment_type.ilike(employment_type.strip()))
+    if experience_level:
+        query = query.filter(JobPosting.experience_level.ilike(experience_level.strip()))
+    if min_salary is not None:
+        query = query.filter(JobPosting.salary_max_inr >= min_salary)
+    if max_deposit is not None:
+        query = query.filter(JobPosting.deposit_amount_inr <= max_deposit)
+
+    jobs = query.order_by(JobPosting.created_at.desc()).all()
 
     results = []
     for j in jobs:
@@ -157,27 +213,14 @@ def search_jobs_directory(
                 continue
         if job_role and job_role.strip().lower() not in j.job_role.lower():
             continue
-        if industry and industry.strip().lower() != j.industry.lower():
-            continue
-        if department and department.strip().lower() != j.department.lower():
-            continue
         if skill and not any(skill.strip().lower() in s.lower() for s in (j.required_skills or [])):
-            continue
-        if location and location.strip().lower() not in j.location.lower():
-            continue
-        if work_mode and work_mode.strip().lower() != j.work_mode.lower():
-            continue
-        if employment_type and employment_type.strip().lower() != j.employment_type.lower():
-            continue
-        if experience_level and experience_level.strip().lower() != j.experience_level.lower():
-            continue
-        if min_salary is not None and j.salary_max_inr < min_salary:
-            continue
-        if max_deposit is not None and j.deposit_amount_inr > max_deposit:
             continue
         results.append(serialize_job(j))
 
-    return {"total": len(results), "items": results}
+    total = len(results)
+    start = max(0, (page - 1) * page_size)
+    paged = results[start : start + page_size]
+    return {"total": total, "page": page, "page_size": page_size, "items": paged}
 
 
 @router.get("/companies")
@@ -242,11 +285,35 @@ def search_candidates_directory(
     max_expected_salary: int | None = None,
     membership_level: str | None = None,
     verified_only: bool = False,
+    page: int = 1,
+    page_size: int = 25,
     current_user: User = Depends(require_roles("recruiter", "admin")),
     db: Session = Depends(get_db),
 ):
     # Only opted-in candidates appear in discovery; plan tiers NEVER boost ranking
-    candidates = db.query(CandidateProfile).filter(CandidateProfile.discoverable.is_(True)).all()
+    query = (
+        db.query(CandidateProfile)
+        .options(joinedload(CandidateProfile.user))
+        .filter(CandidateProfile.discoverable.is_(True))
+    )
+    if experience_level:
+        query = query.filter(CandidateProfile.experience_level.ilike(experience_level.strip()))
+    if min_experience is not None:
+        query = query.filter(CandidateProfile.experience_years >= min_experience)
+    if location:
+        query = query.filter(CandidateProfile.location.ilike(f"%{location.strip()}%"))
+    if availability:
+        query = query.filter(CandidateProfile.availability.ilike(availability.strip()))
+    if max_notice_days is not None:
+        query = query.filter(CandidateProfile.notice_period_days <= max_notice_days)
+    if max_expected_salary is not None:
+        query = query.filter(CandidateProfile.expected_salary_inr <= max_expected_salary)
+    if membership_level:
+        query = query.filter(CandidateProfile.membership_tier_slug.ilike(membership_level.strip()))
+    if verified_only:
+        query = query.filter(CandidateProfile.is_verified.is_(True))
+
+    candidates = query.order_by(CandidateProfile.completion_score.desc(), CandidateProfile.experience_years.desc()).all()
 
     filtered = []
     for c in candidates:
@@ -255,32 +322,56 @@ def search_candidates_directory(
             blob = f"{c.user.full_name} {c.headline} {c.summary} {' '.join(c.skills or [])}".lower()
             if kw not in blob:
                 continue
-        if experience_level and experience_level.strip().lower() != c.experience_level.lower():
-            continue
-        if min_experience is not None and c.experience_years < min_experience:
-            continue
         if skill and not any(skill.strip().lower() in s.lower() for s in (c.skills or [])):
             continue
         if education and education.strip().lower() not in f"{c.education} {c.education_level}".lower():
             continue
         if certification and not any(certification.strip().lower() in cert.lower() for cert in (c.certifications or [])):
             continue
-        if location and location.strip().lower() not in c.location.lower():
-            continue
-        if availability and availability.strip().lower() != c.availability.lower():
-            continue
-        if max_notice_days is not None and c.notice_period_days > max_notice_days:
-            continue
-        if max_expected_salary is not None and c.expected_salary_inr > max_expected_salary:
-            continue
-        if membership_level and membership_level.strip().lower() != c.membership_tier_slug.lower():
-            continue
-        if verified_only and not c.is_verified:
-            continue
         filtered.append(c)
 
-    filtered.sort(
-        key=lambda x: (x.completion_score, x.experience_years),
-        reverse=True,
+    total = len(filtered)
+    start = max(0, (page - 1) * page_size)
+    paged = filtered[start : start + page_size]
+    return {"total": total, "page": page, "page_size": page_size, "items": [_serialize_candidate_card(c) for c in paged]}
+
+
+@router.get("/candidates/recommended")
+def recommended_candidates_for_company(
+    current_user: User = Depends(require_roles("recruiter", "admin")),
+    db: Session = Depends(get_db),
+):
+    """LinkedIn-style top 10 opted-in candidate recommendations matched against the company's open jobs."""
+    company = get_user_company(db, current_user) if current_user.role == "recruiter" else None
+    jobs_q = db.query(JobPosting).filter(JobPosting.status == "open")
+    if company:
+        jobs_q = jobs_q.filter(JobPosting.company_id == company.id)
+    company_jobs = jobs_q.all()
+    if not company_jobs:
+        return {"total": 0, "items": []}
+
+    candidates = (
+        db.query(CandidateProfile)
+        .options(joinedload(CandidateProfile.user))
+        .filter(CandidateProfile.discoverable.is_(True))
+        .all()
     )
-    return {"total": len(filtered), "items": [_serialize_candidate_card(c) for c in filtered]}
+    ranked = []
+    for c in candidates:
+        best_match = None
+        best_job = None
+        for j in company_jobs:
+            m = compute_candidate_match(c, j)
+            if best_match is None or m["score"] > best_match["score"]:
+                best_match = m
+                best_job = j
+        if best_match and best_job:
+            card = _serialize_candidate_card(c)
+            card["best_job_title"] = best_job.title
+            card["best_job_id"] = best_job.id
+            card["match"] = best_match
+            ranked.append(card)
+
+    ranked.sort(key=lambda item: item["match"]["score"], reverse=True)
+    top_ten = ranked[:10]
+    return {"total": len(top_ten), "items": top_ten}

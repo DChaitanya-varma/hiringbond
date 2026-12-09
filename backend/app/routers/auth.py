@@ -1,7 +1,12 @@
 from datetime import datetime, timedelta, timezone
+import hashlib
+import secrets
+from urllib.parse import quote_plus
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import create_access_token, get_current_user, hash_password, verify_password
 from app.models.entities import (
@@ -9,10 +14,17 @@ from app.models.entities import (
     CompanyProfile,
     MembershipPlan,
     Notification,
+    PasswordResetToken,
     User,
     UserMembership,
 )
-from app.schemas.common import CandidateRegisterRequest, LoginRequest, RecruiterRegisterRequest
+from app.schemas.common import (
+    CandidateRegisterRequest,
+    ForgotPasswordRequest,
+    LoginRequest,
+    RecruiterRegisterRequest,
+    ResetPasswordRequest,
+)
 from app.services.email_service import dispatch_workflow_email
 from app.services.workflow_service import compute_candidate_completion, get_user_company, unique_slug
 
@@ -273,7 +285,7 @@ def register_recruiter(body: RecruiterRegisterRequest, db: Session = Depends(get
 
 @router.post("/login")
 def login(body: LoginRequest, db: Session = Depends(get_db)):
-    user = db.query(User).filter(User.email == body.email.lower()).first()
+    user = db.query(User).filter(func.lower(User.email) == body.email.strip().lower()).first()
     if not user or not verify_password(body.password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
     if not user.is_active:
@@ -281,6 +293,125 @@ def login(body: LoginRequest, db: Session = Depends(get_db)):
 
     token = create_access_token(user.id, user.role, user.email)
     return {"access_token": token, "token_type": "bearer", "user": _serialize_user(db, user)}
+
+
+@router.post("/forgot-password")
+def forgot_password(body: ForgotPasswordRequest, db: Session = Depends(get_db)):
+    email_norm = body.email.strip().lower()
+    user = db.query(User).filter(func.lower(User.email) == email_norm).first()
+    if not user or not user.is_active:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No registered account found for '{email_norm}'. Please register first or verify the email.",
+        )
+
+    smtp_ready = bool((settings.SMTP_HOST and settings.SMTP_USER) or settings.RESEND_API_KEY)
+    sender_email = (
+        settings.SMTP_USER
+        if (not settings.SMTP_FROM or settings.SMTP_FROM.strip() == "noreply@jobbers.local")
+        else settings.SMTP_FROM.strip()
+    ) or "in-app-outbox"
+
+    now = datetime.now(timezone.utc)
+    # Invalidate any prior unused reset OTPs for this account
+    db.query(PasswordResetToken).filter(
+        PasswordResetToken.user_id == user.id,
+        PasswordResetToken.used_at.is_(None),
+    ).update({"used_at": now})
+
+    code = f"{secrets.randbelow(900000) + 100000}"
+    token_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
+    reset_row = PasswordResetToken(
+        user_id=user.id,
+        token_hash=token_hash,
+        expires_at=now + timedelta(minutes=15),
+    )
+    db.add(reset_row)
+    db.flush()
+
+    frontend_base = (settings.FRONTEND_URL or "http://localhost:5173").rstrip("/")
+    reset_link = f"{frontend_base}/auth?mode=reset&email={quote_plus(user.email)}&code={code}"
+    outbox = dispatch_workflow_email(
+        db,
+        recipient_email=user.email,
+        recipient_user_id=user.id,
+        subject="Jobbers Password Reset OTP",
+        body_text=(
+            f"Hi {user.full_name},\n\n"
+            f"Your 6-digit password reset OTP is: {code}\n"
+            f"This OTP expires in 15 minutes.\n\n"
+            f"Direct reset link: {reset_link}\n\n"
+            "If you did not request this reset, you can safely ignore this message."
+        ),
+        event_type="password_reset",
+        notification_title="Password Reset OTP Sent",
+        link_path=f"/auth?mode=reset&email={quote_plus(user.email)}",
+    )
+    db.commit()
+
+    if outbox.delivery_status == "failed":
+        raise HTTPException(
+            status_code=502,
+            detail=f"Could not send OTP via SMTP: {outbox.delivery_error or 'SMTP delivery failed'}",
+        )
+
+    return {
+        "message": (
+            f"6-digit reset OTP sent from {sender_email} to {user.email}."
+            if outbox.delivery_status == "sent"
+            else f"6-digit reset OTP created for {user.email} (saved to Email Outbox; SMTP not configured)."
+        ),
+        "email": user.email,
+        "delivery_status": outbox.delivery_status,
+        "smtp_configured": smtp_ready,
+    }
+
+
+@router.post("/reset-password")
+def reset_password(body: ResetPasswordRequest, db: Session = Depends(get_db)):
+    email_norm = body.email.strip().lower()
+    user = db.query(User).filter(func.lower(User.email) == email_norm).first()
+    if not user or not user.is_active:
+        raise HTTPException(status_code=400, detail="Invalid email or reset code")
+
+    code_hash = hashlib.sha256(body.code.strip().encode("utf-8")).hexdigest()
+    now = datetime.now(timezone.utc)
+    token_row = (
+        db.query(PasswordResetToken)
+        .filter(
+            PasswordResetToken.user_id == user.id,
+            PasswordResetToken.token_hash == code_hash,
+            PasswordResetToken.used_at.is_(None),
+        )
+        .order_by(PasswordResetToken.id.desc())
+        .first()
+    )
+    if not token_row:
+        raise HTTPException(status_code=400, detail="Invalid or already used reset code")
+
+    exp = token_row.expires_at
+    if exp.tzinfo is None:
+        exp = exp.replace(tzinfo=timezone.utc)
+    if exp < now:
+        raise HTTPException(status_code=400, detail="Reset code has expired. Request a new code.")
+
+    user.password_hash = hash_password(body.new_password)
+    token_row.used_at = now
+    dispatch_workflow_email(
+        db,
+        recipient_email=user.email,
+        recipient_user_id=user.id,
+        subject="Jobbers Password Changed Successfully",
+        body_text=(
+            f"Hi {user.full_name},\n\n"
+            "Your Jobbers account password has been updated. You can now sign in with your new password."
+        ),
+        event_type="password_reset_completed",
+        notification_title="Password Updated",
+        link_path="/auth",
+    )
+    db.commit()
+    return {"message": "Password reset successfully. You can now sign in with your new password."}
 
 
 @router.get("/me")

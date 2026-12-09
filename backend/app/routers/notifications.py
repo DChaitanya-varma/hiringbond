@@ -61,7 +61,75 @@ def list_email_outbox(current_user: User = Depends(get_current_user), db: Sessio
             "body_html": e.body_html,
             "event_type": e.event_type,
             "delivery_mode": e.delivery_mode,
+            "delivery_status": e.delivery_status,
+            "delivery_error": e.delivery_error,
+            "related_type": e.related_type,
+            "related_id": e.related_id,
+            "link_path": e.link_path,
             "sent_at": e.sent_at,
         }
         for e in emails
     ]
+
+
+@router.delete("/outbox/{outbox_id}")
+def delete_outbox_message(
+    outbox_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    row = db.query(EmailOutbox).filter(EmailOutbox.id == outbox_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Outbox message not found")
+    if current_user.role != "admin" and row.recipient_user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Cannot remove another user's outbox message")
+    db.delete(row)
+    db.commit()
+    return {"deleted": True, "id": outbox_id}
+
+
+@router.post("/outbox/clear")
+def clear_email_outbox(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Manually clears all outbox messages visible to the signed-in user and marks their alerts read."""
+    query = db.query(EmailOutbox)
+    if current_user.role != "admin":
+        query = query.filter(EmailOutbox.recipient_user_id == current_user.id)
+    cleared_count = query.delete(synchronize_session=False)
+    db.query(Notification).filter(
+        Notification.user_id == current_user.id,
+        Notification.is_read.is_(False),
+    ).update({"is_read": True}, synchronize_session=False)
+    db.commit()
+    return {"cleared_count": cleared_count}
+
+
+@router.post("/clear-read")
+def clear_read_notifications(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Removes read notifications for the signed-in user."""
+    cleared_count = (
+        db.query(Notification)
+        .filter(Notification.user_id == current_user.id, Notification.is_read.is_(True))
+        .delete(synchronize_session=False)
+    )
+    db.commit()
+    return {"cleared_count": cleared_count}
+
+
+@router.post("/read-all")
+def mark_all_notifications_read(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    updated = (
+        db.query(Notification)
+        .filter(Notification.user_id == current_user.id, Notification.is_read.is_(False))
+        .update({"is_read": True}, synchronize_session=False)
+    )
+    db.commit()
+    return {"marked_read": updated}

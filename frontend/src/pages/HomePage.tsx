@@ -48,6 +48,7 @@ export function HomePage() {
   const [selectedDept, setSelectedDept] = useState<string>("");
   const [selectedRole, setSelectedRole] = useState<string>("");
   const [demoBusy, setDemoBusy] = useState<string>("");
+  const [recTopCandidates, setRecTopCandidates] = useState<any[]>([]);
 
   useEffect(() => {
     apiRequest("/directories/homepage").then((data) => {
@@ -63,6 +64,13 @@ export function HomePage() {
         }
       }
     });
+    if (user?.role === "recruiter") {
+      apiRequest<{ items: any[] }>("/directories/candidates/recommended")
+        .then((r) => setRecTopCandidates(r.items || []))
+        .catch(() => setRecTopCandidates([]));
+    } else {
+      setRecTopCandidates([]);
+    }
   }, [user?.role]);
 
   useGSAP(
@@ -272,9 +280,33 @@ export function HomePage() {
                 2. Directory Listings
               </Link>
               <ChevronRight className="h-3.5 w-3.5" />
-              <span>3. Detail &amp; Job-Fit</span>
+              <Link
+                to={
+                  user?.role === "recruiter"
+                    ? recTopCandidates[0]
+                      ? `/candidates/${recTopCandidates[0].slug}`
+                      : "/candidates"
+                    : showcase?.recommended_jobs?.[0]
+                    ? `/jobs/${showcase.recommended_jobs[0].slug}`
+                    : "/jobs"
+                }
+                className="font-medium text-[#12161F] hover:text-[#0F766E] hover:underline"
+              >
+                3. Detail &amp; Job-Fit
+              </Link>
               <ChevronRight className="h-3.5 w-3.5" />
-              <span>4. Application / Simulated Deposit</span>
+              <Link
+                to={
+                  user?.role === "candidate"
+                    ? "/dashboard"
+                    : showcase?.recommended_jobs?.[0]
+                    ? `/jobs/${showcase.recommended_jobs[0].slug}`
+                    : "/plans"
+                }
+                className="font-medium text-[#12161F] hover:text-[#0F766E] hover:underline"
+              >
+                4. Application / Simulated Deposit
+              </Link>
               <ChevronRight className="h-3.5 w-3.5" />
               <Link to="/dashboard" className="font-semibold text-[#0F766E] hover:underline">
                 5. Role Dashboard
@@ -284,7 +316,43 @@ export function HomePage() {
         </section>
 
         <div className="scroll-section mx-auto max-w-7xl space-y-14 px-4 py-12 sm:px-6">
+          {/* Recruiter Top 10 Recommended Opted-In Candidates */}
+          {user?.role === "recruiter" && recTopCandidates.length > 0 && (
+            <section className="scroll-reveal">
+              <div className="flex items-end justify-between">
+                <div>
+                  <p className="font-mono-code text-xs font-semibold uppercase tracking-wider text-[#0F766E]">
+                    LinkedIn-Style Discovery (Top 10 Matches for Your Jobs)
+                  </p>
+                  <h2 className="font-display mt-1 text-3xl font-bold text-[#12161F]">
+                    Recommended Candidates
+                  </h2>
+                </div>
+                <Link to="/candidates" className="inline-flex items-center gap-1 text-xs font-semibold text-[#0F766E] hover:underline">
+                  Full Candidate Search <ArrowRight className="h-3.5 w-3.5" />
+                </Link>
+              </div>
+              <div className="mt-5 grid gap-4 md:grid-cols-2">
+                {recTopCandidates.map((cand) => (
+                  <Link key={cand.id} to={`/candidates/${cand.slug}`} className="editorial-card p-5">
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <h3 className="font-grotesk text-base font-bold text-[#12161F]">{cand.full_name}</h3>
+                        <p className="text-xs text-[#525B6C]">{cand.headline}</p>
+                        <p className="mt-1 text-[11px] font-semibold text-[#0F766E]">
+                          Matches: {cand.best_job_title} ({cand.match?.score}%)
+                        </p>
+                      </div>
+                      <MembershipBadge tierSlug={cand.membership_tier_slug} isVerified={cand.is_verified} />
+                    </div>
+                  </Link>
+                ))}
+              </div>
+            </section>
+          )}
+
           {/* 4-Level Popular Categories Explorer */}
+          {(!user || user.role !== "recruiter") && (
           <section className="scroll-reveal">
             <div className="flex flex-wrap items-end justify-between gap-4">
               <div>
@@ -383,6 +451,7 @@ export function HomePage() {
               </div>
             </div>
           </section>
+          )}
 
           {/* Recommended Jobs */}
           {(!user || user.role !== "recruiter") && (

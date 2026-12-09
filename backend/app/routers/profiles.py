@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta, timezone
+import hashlib
 import secrets
 from pathlib import Path
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
@@ -6,7 +8,17 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import get_current_user, get_current_user_optional, hash_password, require_roles
-from app.models.entities import Application, CandidateProfile, CompanyProfile, CompanyReview, JobPosting, MembershipPlan, User
+from app.models.entities import (
+    Application,
+    CandidateProfile,
+    CompanyProfile,
+    CompanyReview,
+    EmailVerificationOtp,
+    JobPosting,
+    MembershipPlan,
+    User,
+    UserMembership,
+)
 from app.routers.jobs import serialize_job
 from app.schemas.common import (
     CandidateProfileUpdateRequest,
@@ -15,8 +27,10 @@ from app.schemas.common import (
     CompanyReviewCreateRequest,
     InviteSeatRequest,
     ResumeVersionCreateRequest,
+    VerifyEmailOtpRequest,
 )
 from app.services.email_service import dispatch_workflow_email
+from app.services.resume_parser import parse_resume_bytes
 from app.services.workflow_service import compute_candidate_completion, get_user_company
 
 
@@ -45,6 +59,8 @@ def _serialize_candidate_full(c: CandidateProfile) -> dict:
         "notice_period_days": c.notice_period_days,
         "availability": c.availability,
         "resume_url": c.resume_url,
+        "photo_url": c.photo_url,
+        "ai_consent": c.ai_consent,
         "supporting_docs": c.supporting_docs,
         "linkedin_url": c.linkedin_url,
         "github_url": c.github_url,
@@ -175,6 +191,61 @@ def upload_candidate_resume(
     }
 
 
+@router.post("/candidate/resume-parse")
+def upload_and_parse_resume(
+    file: UploadFile = File(...),
+    current_user: User = Depends(require_roles("candidate")),
+    db: Session = Depends(get_db),
+):
+    """Upload PDF/DOCX resume and extract fields for candidate review before saving."""
+    profile = current_user.candidate_profile
+    if not profile:
+        raise HTTPException(status_code=404, detail="Candidate profile not found")
+
+    ext = Path(file.filename or "resume.pdf").suffix.lower() or ".pdf"
+    if ext not in (".pdf", ".docx", ".txt"):
+        raise HTTPException(status_code=400, detail="Supported resume formats: PDF, DOCX, TXT")
+
+    content = file.file.read()
+    filename = f"cand_{profile.id}_{secrets.token_hex(4)}{ext}"
+    dest = settings.upload_path / filename
+    dest.write_bytes(content)
+
+    public_url = f"/uploads/{filename}"
+    profile.resume_url = public_url
+    profile.completion_score = compute_candidate_completion(profile)
+    db.commit()
+
+    parsed = parse_resume_bytes(content, file.filename or filename, profile.id)
+    return {
+        "resume_url": public_url,
+        "completion_score": profile.completion_score,
+        "requires_confirmation": True,
+        **parsed,
+    }
+
+
+@router.post("/candidate/photo")
+def upload_candidate_photo(
+    file: UploadFile = File(...),
+    current_user: User = Depends(require_roles("candidate")),
+    db: Session = Depends(get_db),
+):
+    profile = current_user.candidate_profile
+    if not profile:
+        raise HTTPException(status_code=404, detail="Candidate profile not found")
+    ext = Path(file.filename or "photo.png").suffix.lower() or ".png"
+    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+        raise HTTPException(status_code=400, detail="Supported photo formats: PNG, JPG, JPEG, WEBP")
+
+    filename = f"cand_{profile.id}_avatar_{secrets.token_hex(4)}{ext}"
+    dest = settings.upload_path / filename
+    dest.write_bytes(file.file.read())
+    profile.photo_url = f"/uploads/{filename}"
+    db.commit()
+    return {"photo_url": profile.photo_url}
+
+
 @router.post("/candidate/request-verification")
 def request_candidate_verification(
     body: CandidateVerificationRequest,
@@ -205,6 +276,145 @@ def request_candidate_verification(
     return {"verification_status": profile.verification_status, "evidence": profile.verification_evidence}
 
 
+@router.post("/candidate/send-verification-otp")
+def send_candidate_verification_otp(
+    current_user: User = Depends(require_roles("candidate")),
+    db: Session = Depends(get_db),
+):
+    profile = current_user.candidate_profile
+    if not profile:
+        raise HTTPException(status_code=404, detail="Candidate profile not found")
+
+    now = datetime.now(timezone.utc)
+    db.query(EmailVerificationOtp).filter(
+        EmailVerificationOtp.user_id == current_user.id,
+        EmailVerificationOtp.used_at.is_(None),
+    ).update({"used_at": now})
+
+    code = f"{secrets.randbelow(900000) + 100000}"
+    token_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
+    db.add(
+        EmailVerificationOtp(
+            user_id=current_user.id,
+            token_hash=token_hash,
+            expires_at=now + timedelta(minutes=15),
+        )
+    )
+    db.flush()
+
+    outbox = dispatch_workflow_email(
+        db,
+        recipient_email=current_user.email,
+        recipient_user_id=current_user.id,
+        subject="Jobbers Email Verification OTP Code",
+        body_text=(
+            f"Hi {current_user.full_name},\n\n"
+            f"Your 6-digit email verification OTP is: {code}\n"
+            "This code expires in 15 minutes.\n\n"
+            "Enter this OTP in your Candidate Dashboard or Online Resume page to verify your account "
+            "and upgrade from Free Candidate to Verified Candidate (INR 0)."
+        ),
+        event_type="email_verification_otp",
+        notification_title="Email Verification OTP Sent",
+        link_path="/resume-builder",
+    )
+    db.commit()
+    if outbox.delivery_status == "failed":
+        raise HTTPException(
+            status_code=502,
+            detail=f"Could not send verification OTP via SMTP: {outbox.delivery_error or 'SMTP delivery failed'}",
+        )
+    return {
+        "message": f"6-digit verification OTP sent to {current_user.email}.",
+        "email": current_user.email,
+        "delivery_status": outbox.delivery_status,
+        "smtp_configured": bool((settings.SMTP_HOST and settings.SMTP_USER) or settings.RESEND_API_KEY),
+    }
+
+
+@router.post("/candidate/verify-email-otp")
+def verify_candidate_email_otp(
+    body: VerifyEmailOtpRequest,
+    current_user: User = Depends(require_roles("candidate")),
+    db: Session = Depends(get_db),
+):
+    profile = current_user.candidate_profile
+    if not profile:
+        raise HTTPException(status_code=404, detail="Candidate profile not found")
+
+    now = datetime.now(timezone.utc)
+    code_hash = hashlib.sha256(body.code.strip().encode("utf-8")).hexdigest()
+    otp_row = (
+        db.query(EmailVerificationOtp)
+        .filter(
+            EmailVerificationOtp.user_id == current_user.id,
+            EmailVerificationOtp.token_hash == code_hash,
+            EmailVerificationOtp.used_at.is_(None),
+        )
+        .order_by(EmailVerificationOtp.id.desc())
+        .first()
+    )
+    if not otp_row:
+        raise HTTPException(status_code=400, detail="Invalid or already used verification OTP")
+
+    exp = otp_row.expires_at
+    if exp.tzinfo is None:
+        exp = exp.replace(tzinfo=timezone.utc)
+    if exp < now:
+        raise HTTPException(status_code=400, detail="Verification OTP expired. Please request a new code.")
+
+    otp_row.used_at = now
+    profile.is_verified = True
+    profile.verification_status = "verified"
+    profile.verification_note = f"Verified via Email OTP ({current_user.email})"
+
+    upgraded_to_verified = False
+    if profile.membership_tier_slug == "free-candidate":
+        ver_plan = db.query(MembershipPlan).filter(MembershipPlan.slug == "verified-candidate").first()
+        if ver_plan:
+            profile.membership_tier_slug = ver_plan.slug
+            db.query(UserMembership).filter(
+                UserMembership.user_id == current_user.id,
+                UserMembership.status == "active",
+            ).update({"status": "expired"})
+            db.add(
+                UserMembership(
+                    user_id=current_user.id,
+                    plan_id=ver_plan.id,
+                    status="active",
+                    started_at=now,
+                    expires_at=now + timedelta(days=365),
+                )
+            )
+            upgraded_to_verified = True
+
+    dispatch_workflow_email(
+        db,
+        recipient_email=current_user.email,
+        recipient_user_id=current_user.id,
+        subject="Email Verified — Verified Candidate Status Activated",
+        body_text=(
+            f"Hi {current_user.full_name},\n\n"
+            "Your email OTP has been verified cleanly! "
+            + (
+                "Your Free Candidate account has been upgraded to Verified Candidate (INR 0)."
+                if upgraded_to_verified
+                else "Your Verified badge is now active on your profile."
+            )
+        ),
+        event_type="email_otp_verified",
+        notification_title="Account Verified via Email OTP",
+        link_path="/dashboard",
+    )
+    db.commit()
+    db.refresh(profile)
+    return {
+        "verified": True,
+        "upgraded_to_verified": upgraded_to_verified,
+        "profile": _serialize_candidate_full(profile),
+    }
+
+
 @router.post("/candidate/resume-versions")
 def add_resume_version(
     body: ResumeVersionCreateRequest,
@@ -220,15 +430,84 @@ def add_resume_version(
             detail="Multiple resume versions are an Elite Candidate tool. Current tier can edit the primary resume.",
         )
     versions = list(profile.resume_versions or [])
+    next_id = max([int(v.get("id", 0)) for v in versions], default=0) + 1
     versions.append(
         {
-            "id": len(versions) + 1,
+            "id": next_id,
             "name": body.name.strip(),
+            "detected_role": body.name.strip(),
             "headline": body.headline.strip() or profile.headline,
             "summary": body.summary.strip() or profile.summary,
             "skills": body.skills or profile.skills,
+            "resume_url": profile.resume_url,
+            "file_name": "",
         }
     )
+    profile.resume_versions = versions
+    db.commit()
+    return {"resume_versions": profile.resume_versions}
+
+
+@router.post("/candidate/resume-versions/upload")
+def upload_resume_version_pdf(
+    file: UploadFile = File(...),
+    label: str = "",
+    current_user: User = Depends(require_roles("candidate")),
+    db: Session = Depends(get_db),
+):
+    """Elite tool: Upload a role-specific PDF/DOCX resume and auto-title it by the role detected inside."""
+    profile = current_user.candidate_profile
+    if not profile:
+        raise HTTPException(status_code=404, detail="Candidate profile not found")
+    if profile.membership_tier_slug != "elite-candidate":
+        raise HTTPException(
+            status_code=403,
+            detail="Multiple resume versions are an Elite Candidate tool.",
+        )
+
+    ext = Path(file.filename or "resume.pdf").suffix.lower() or ".pdf"
+    if ext not in (".pdf", ".docx", ".txt"):
+        raise HTTPException(status_code=400, detail="Supported resume formats: PDF, DOCX, TXT")
+
+    content = file.file.read()
+    filename = f"cand_{profile.id}_ver_{secrets.token_hex(4)}{ext}"
+    dest = settings.upload_path / filename
+    dest.write_bytes(content)
+    public_url = f"/uploads/{filename}"
+
+    parsed = parse_resume_bytes(content, file.filename or filename, profile.id)
+    ef = parsed.get("extracted_fields") or {}
+    detected_role = (ef.get("detected_role") or ef.get("headline") or Path(file.filename or "Tailored Resume").stem).strip()
+    version_name = (label or "").strip() or detected_role
+
+    versions = list(profile.resume_versions or [])
+    next_id = max([int(v.get("id", 0)) for v in versions], default=0) + 1
+    new_version = {
+        "id": next_id,
+        "name": version_name[:100],
+        "detected_role": detected_role[:100],
+        "headline": (ef.get("headline") or detected_role)[:200],
+        "summary": (ef.get("summary") or profile.summary)[:600],
+        "skills": ef.get("skills") or profile.skills,
+        "resume_url": public_url,
+        "file_name": file.filename or filename,
+    }
+    versions.append(new_version)
+    profile.resume_versions = versions
+    db.commit()
+    return {"added_version": new_version, "resume_versions": profile.resume_versions}
+
+
+@router.delete("/candidate/resume-versions/{version_id}")
+def delete_resume_version(
+    version_id: int,
+    current_user: User = Depends(require_roles("candidate")),
+    db: Session = Depends(get_db),
+):
+    profile = current_user.candidate_profile
+    if not profile:
+        raise HTTPException(status_code=404, detail="Candidate profile not found")
+    versions = [v for v in (profile.resume_versions or []) if int(v.get("id", 0)) != version_id]
     profile.resume_versions = versions
     db.commit()
     return {"resume_versions": profile.resume_versions}

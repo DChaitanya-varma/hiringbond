@@ -26,6 +26,11 @@ export function PlansPage() {
     apiRequest<Record<string, number>>("/ai/cost-catalog").then(setCosts).catch(() => {});
   }, []);
 
+  useEffect(() => {
+    if (user?.role === "candidate") setRoleFilter("candidate");
+    if (user?.role === "recruiter") setRoleFilter("recruiter");
+  }, [user?.role]);
+
   const handleSelectPlan = async (plan: MembershipPlan) => {
     if (!user) {
       navigate("/auth");
@@ -103,20 +108,22 @@ export function PlansPage() {
             </p>
           </div>
 
-          <div className="flex rounded-xl border border-[#E4E0D8] bg-white p-1 text-xs font-semibold">
-            <button
-              onClick={() => setRoleFilter("candidate")}
-              className={`rounded-lg px-4 py-2 ${roleFilter === "candidate" ? "bg-[#0B0F17] text-white" : "text-[#525B6C]"}`}
-            >
-              Candidate Plans
-            </button>
-            <button
-              onClick={() => setRoleFilter("recruiter")}
-              className={`rounded-lg px-4 py-2 ${roleFilter === "recruiter" ? "bg-[#0B0F17] text-white" : "text-[#525B6C]"}`}
-            >
-              Company Plans
-            </button>
-          </div>
+          {(!user || user.role === "admin") && (
+            <div className="flex rounded-xl border border-[#E4E0D8] bg-white p-1 text-xs font-semibold">
+              <button
+                onClick={() => setRoleFilter("candidate")}
+                className={`rounded-lg px-4 py-2 ${roleFilter === "candidate" ? "bg-[#0B0F17] text-white" : "text-[#525B6C]"}`}
+              >
+                Candidate Plans
+              </button>
+              <button
+                onClick={() => setRoleFilter("recruiter")}
+                className={`rounded-lg px-4 py-2 ${roleFilter === "recruiter" ? "bg-[#0B0F17] text-white" : "text-[#525B6C]"}`}
+              >
+                Company Plans
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Fair Rules Notice */}
@@ -131,8 +138,9 @@ export function PlansPage() {
           <div className="flex items-start gap-2">
             <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#0F766E]" />
             <span>
-              <strong>Company-Owned Seats:</strong> One employer subscription attaches to the company; invited HR
-              seats share jobs, sourcing, and credits.
+              {roleFilter === "candidate"
+                ? "Equal Job Matching: Paid candidate plans never boost match scores or recruiter search rank."
+                : "Company-Owned Seats: One employer subscription attaches to the company; invited HR seats share jobs, sourcing, and credits."}
             </span>
           </div>
           <div className="flex items-start gap-2">
@@ -197,13 +205,20 @@ export function PlansPage() {
                 </div>
 
                 {!plan.is_purchasable ? (
-                  <Link
-                    to={user ? "/resume-builder" : "/auth"}
-                    className="mt-6 flex w-full items-center justify-center gap-2 rounded-xl border border-[#0F766E] bg-emerald-50 py-2.5 font-grotesk text-xs font-semibold text-[#0F766E] hover:bg-[#0F766E] hover:text-white"
-                  >
-                    <ShieldCheck className="h-3.5 w-3.5" />
-                    Submit Evidence for Admin Review
-                  </Link>
+                  user?.candidate_profile?.is_verified ? (
+                    <div className="mt-6 flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 py-2.5 font-grotesk text-xs font-semibold text-emerald-800">
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                      Verified Active
+                    </div>
+                  ) : (
+                    <Link
+                      to={user ? "/resume-builder" : "/auth"}
+                      className="mt-6 flex w-full items-center justify-center gap-2 rounded-xl border border-[#0F766E] bg-emerald-50 py-2.5 font-grotesk text-xs font-semibold text-[#0F766E] hover:bg-[#0F766E] hover:text-white"
+                    >
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                      Verify Email OTP or Submit Evidence
+                    </Link>
+                  )
                 ) : (
                   <button
                     onClick={() => handleSelectPlan(plan)}

@@ -95,6 +95,8 @@ class CandidateProfile(Base):
     notice_period_days: Mapped[int] = mapped_column(Integer, default=15, nullable=False)
     availability: Mapped[str] = mapped_column(String(60), default="Immediate", nullable=False)
     resume_url: Mapped[str] = mapped_column(String(500), default="", nullable=False)
+    photo_url: Mapped[str] = mapped_column(String(500), default="", nullable=False)
+    ai_consent: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     supporting_docs: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     linkedin_url: Mapped[str] = mapped_column(String(300), default="", nullable=False)
     github_url: Mapped[str] = mapped_column(String(300), default="", nullable=False)
@@ -176,6 +178,7 @@ class JobPosting(Base):
     job_role: Mapped[str] = mapped_column(String(120), default="Software Engineer", nullable=False)
     deposit_amount_inr: Mapped[int] = mapped_column(Integer, default=2000, nullable=False)
     response_buffer_hours: Mapped[int] = mapped_column(Integer, default=72, nullable=False)
+    min_ats_score: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     client_workspace: Mapped[str] = mapped_column(String(120), default="", nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="open", index=True, nullable=False)  # open | closed | archived | frozen
     is_recommended: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
@@ -261,7 +264,10 @@ class WithdrawalRequest(Base):
     ai_evaluation: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     reviewed_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     review_note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    company_context: Mapped[str] = mapped_column(Text, default="", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    application: Mapped["Application"] = relationship()
 
 
 class Interview(Base):
@@ -272,13 +278,18 @@ class Interview(Base):
     job_id: Mapped[int] = mapped_column(ForeignKey("job_postings.id", ondelete="CASCADE"), nullable=False)
     company_id: Mapped[int] = mapped_column(ForeignKey("company_profiles.id", ondelete="CASCADE"), index=True, nullable=False)
     candidate_user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
-    round_type: Mapped[str] = mapped_column(String(60), nullable=False)  # Assessment | Technical Interview | HR Interview
+    round_type: Mapped[str] = mapped_column(String(60), nullable=False)  # Technical Interview | HR Interview
+    interview_mode: Mapped[str] = mapped_column(String(20), default="online", nullable=False)  # online | offline
     scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     duration_minutes: Mapped[int] = mapped_column(Integer, default=45, nullable=False)
     meeting_link_or_location: Mapped[str] = mapped_column(String(300), nullable=False)
     interviewer_name: Mapped[str] = mapped_column(String(120), default="Hiring Panel", nullable=False)
     notes: Mapped[str] = mapped_column(Text, default="", nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="scheduled", nullable=False)
+    candidate_response: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)  # pending | confirmed | reschedule_requested
+    reschedule_reason: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    feedback: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    interview_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
     application: Mapped["Application"] = relationship(back_populates="interviews")
@@ -355,6 +366,11 @@ class EmailOutbox(Base):
     body_text: Mapped[str] = mapped_column(Text, nullable=False)
     event_type: Mapped[str] = mapped_column(String(80), index=True, nullable=False)
     delivery_mode: Mapped[str] = mapped_column(String(40), default="in_app_outbox", nullable=False)
+    delivery_status: Mapped[str] = mapped_column(String(32), default="sent", nullable=False)  # sent | failed | outbox_only
+    delivery_error: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    related_type: Mapped[str] = mapped_column(String(40), default="", nullable=False)
+    related_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    link_path: Mapped[str] = mapped_column(String(300), default="/dashboard", nullable=False)
     sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
@@ -368,4 +384,26 @@ class Notification(Base):
     event_type: Mapped[str] = mapped_column(String(80), nullable=False)
     link_path: Mapped[str] = mapped_column(String(300), default="/dashboard", nullable=False)
     is_read: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class PasswordResetToken(Base):
+    __tablename__ = "password_reset_tokens"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class EmailVerificationOtp(Base):
+    __tablename__ = "email_verification_otps"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

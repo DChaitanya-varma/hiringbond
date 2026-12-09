@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440
     CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
+    FRONTEND_URL: str = "http://localhost:5173"
     UPLOAD_DIR: str = "uploads"
 
     # Hybrid AI configuration
@@ -27,6 +28,7 @@ class Settings(BaseSettings):
     ANTHROPIC_API_KEY: str = ""
     GEMINI_API_KEY: str = ""
     OPENAI_API_KEY: str = ""
+    NVIDIA_API_KEY: str = ""
 
     # Email configuration (all emails are always persisted to email_outbox)
     SMTP_HOST: str = ""

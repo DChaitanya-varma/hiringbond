@@ -2,8 +2,8 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import get_current_user, require_roles
-from app.models.entities import DepositEscrow, JobPosting, MembershipPlan, User
+from app.core.security import get_current_user, get_current_user_optional, require_roles
+from app.models.entities import Application, DepositEscrow, JobPosting, MembershipPlan, PaymentOrder, User
 from app.schemas.common import JobCreateRequest, JobUpdateRequest
 from app.services.workflow_service import get_user_company, refund_escrow, unique_slug
 
@@ -36,6 +36,8 @@ def serialize_job(job: JobPosting, include_applicant_count: bool = True) -> dict
         "job_role": job.job_role,
         "deposit_amount_inr": job.deposit_amount_inr,
         "response_buffer_hours": job.response_buffer_hours,
+        "min_ats_score": job.min_ats_score,
+        "client_workspace": job.client_workspace,
         "status": job.status,
         "is_recommended": job.is_recommended,
         "created_at": job.created_at,
@@ -136,6 +138,8 @@ def create_job(
         job_role=body.job_role.strip(),
         deposit_amount_inr=body.deposit_amount_inr,
         response_buffer_hours=body.response_buffer_hours,
+        min_ats_score=body.min_ats_score,
+        client_workspace=body.client_workspace.strip(),
         status="open",
     )
     db.add(job)
@@ -234,10 +238,54 @@ def change_job_status(
 
 
 @router.get("/{job_slug}")
-def get_job_detail(job_slug: str, db: Session = Depends(get_db)):
+def get_job_detail(
+    job_slug: str,
+    current_user: User | None = Depends(get_current_user_optional),
+    db: Session = Depends(get_db),
+):
     job = db.query(JobPosting).filter(JobPosting.slug == job_slug).first()
     if not job and job_slug.isdigit():
         job = db.query(JobPosting).filter(JobPosting.id == int(job_slug)).first()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
-    return serialize_job(job)
+    if current_user and current_user.role == "recruiter":
+        comp = get_user_company(db, current_user)
+        if not comp or job.company_id != comp.id:
+            raise HTTPException(
+                status_code=403,
+                detail="Role isolation enforced: Recruiters cannot view other companies' job postings.",
+            )
+
+    payload = serialize_job(job)
+    if current_user and current_user.role == "candidate" and current_user.candidate_profile:
+        existing = (
+            db.query(Application)
+            .filter(Application.job_id == job.id, Application.candidate_id == current_user.candidate_profile.id)
+            .first()
+        )
+        if existing:
+            pending_order = (
+                db.query(PaymentOrder)
+                .filter(
+                    PaymentOrder.purpose == "job_deposit",
+                    PaymentOrder.reference_id == existing.id,
+                    PaymentOrder.status == "pending",
+                )
+                .order_by(PaymentOrder.id.desc())
+                .first()
+            )
+            payload["my_application"] = {
+                "id": existing.id,
+                "status": existing.status,
+                "pending_order": (
+                    {
+                        "order_code": pending_order.order_code,
+                        "amount_inr": pending_order.amount_inr,
+                        "qr_payload": pending_order.qr_payload,
+                        "status": pending_order.status,
+                    }
+                    if pending_order
+                    else None
+                ),
+            }
+    return payload

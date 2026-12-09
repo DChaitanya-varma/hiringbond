@@ -8,6 +8,7 @@ from app.models.entities import (
     CandidateProfile,
     CompanyProfile,
     DepositEscrow,
+    Interview,
     JobPosting,
     MembershipPlan,
     PaymentOrder,
@@ -18,10 +19,10 @@ from app.services.email_service import dispatch_workflow_email
 
 
 PIPELINE_STAGES = [
+    "Pending Payment",
     "Applied",
     "Under Review",
     "Shortlisted",
-    "Assessment",
     "Technical Interview",
     "HR Interview",
     "Selected",
@@ -30,7 +31,7 @@ PIPELINE_STAGES = [
     "Withdrawn",
 ]
 
-ACTIVE_REVIEW_STAGES = {"Applied", "Under Review", "Shortlisted", "Assessment", "Technical Interview", "HR Interview"}
+ACTIVE_REVIEW_STAGES = {"Applied", "Under Review", "Shortlisted", "Technical Interview", "HR Interview"}
 
 
 def utcnow() -> datetime:
@@ -196,6 +197,18 @@ def complete_qr_payment_order(db: Session, order: PaymentOrder, user: User) -> d
         order.status = "held_in_escrow"
         application = db.query(Application).filter(Application.id == order.reference_id).first()
         if application:
+            if application.status == "Pending Payment":
+                application.status = "Applied"
+                history = list(application.stage_history or [])
+                history.append(
+                    {
+                        "stage": "Applied",
+                        "actor_role": "candidate",
+                        "note": f"Simulated deposit confirmed ({order.order_code}); application submitted.",
+                        "timestamp": now.isoformat(),
+                    }
+                )
+                application.stage_history = history
             escrow = db.query(DepositEscrow).filter(DepositEscrow.application_id == application.id).first()
             if escrow:
                 escrow.payment_order_id = order.id
@@ -204,19 +217,35 @@ def complete_qr_payment_order(db: Session, order: PaymentOrder, user: User) -> d
                 db,
                 recipient_email=user.email,
                 recipient_user_id=user.id,
-                subject=f"[Simulated Deposit Workflow] Application Deposit Recorded: INR {order.amount_inr} ({order.order_code})",
+                subject=f"[Simulated Deposit Workflow] Application Confirmed: {application.job.title} ({order.order_code})",
                 body_text=(
                     f"Hi {user.full_name},\n\n"
-                    f"This is a simulated one-time job application deposit workflow (no real money charged).\n"
-                    f"Simulated Deposit Amount: INR {order.amount_inr} for '{application.job.title}' "
-                    f"at {application.job.company.company_name} (Ref: {order.order_code})."
+                    f"Your simulated one-time job application deposit of INR {order.amount_inr} is recorded (no real money charged).\n"
+                    f"Application Status: Applied to '{application.job.title}' at {application.job.company.company_name}."
                 ),
                 event_type="deposit_held",
-                notification_title="Simulated Deposit Recorded",
-                link_path="/dashboard",
+                notification_title=f"Applied: {application.job.title}",
+                link_path=f"/jobs/{application.job.slug}",
+                related_type="job",
+                related_id=application.job_id,
+            )
+            dispatch_workflow_email(
+                db,
+                recipient_email=application.job.company.user.email,
+                recipient_user_id=application.job.company.user_id,
+                subject=f"New Applicant ({application.ai_match_score}% Match): {user.full_name} for {application.job.title}",
+                body_text=(
+                    f"Candidate {user.full_name} completed application for '{application.job.title}'.\n"
+                    f"AI Fit Summary: {application.ai_match_summary}"
+                ),
+                event_type="new_application",
+                notification_title=f"New Applicant for {application.job.title}",
+                link_path=f"/candidates/{application.candidate.slug}",
+                related_type="candidate",
+                related_id=application.candidate_id,
             )
         db.flush()
-        return {"order": order, "escrow_status": "held"}
+        return {"order": order, "escrow_status": "held", "application_status": application.status if application else None}
 
     order.status = "paid"
     db.flush()
@@ -264,7 +293,9 @@ def refund_escrow(
             ),
             event_type="deposit_refunded",
             notification_title=f"INR {escrow.amount_inr} Deposit Refunded",
-            link_path="/dashboard",
+            link_path=f"/jobs/{job.slug}" if job else "/dashboard",
+            related_type="application",
+            related_id=escrow.application_id,
         )
     db.flush()
     return escrow
@@ -280,6 +311,35 @@ def advance_application_stage(
 ) -> Application:
     if new_stage not in PIPELINE_STAGES:
         raise ValueError(f"Invalid pipeline stage: {new_stage}")
+    if new_stage == "Pending Payment":
+        raise ValueError("Cannot manually move an application to Pending Payment.")
+
+    if actor_role in ("recruiter", "admin"):
+        if new_stage == "Selected":
+            has_completed_iv = (
+                db.query(Interview)
+                .filter(Interview.application_id == application.id, Interview.status == "completed")
+                .first()
+                is not None
+            )
+            if not has_completed_iv:
+                raise ValueError(
+                    "Selected outcome requires completing a Technical or HR Interview first."
+                )
+        elif new_stage == "Rejected":
+            has_completed_iv = (
+                db.query(Interview)
+                .filter(Interview.application_id == application.id, Interview.status == "completed")
+                .first()
+                is not None
+            )
+            allowed_pre_iv = {"Under Review", "Shortlisted", "Technical Interview", "HR Interview"}
+            if application.status not in allowed_pre_iv and not has_completed_iv:
+                raise ValueError(
+                    "Complete Under Review or an interview before rejecting an application."
+                )
+        elif new_stage == "Joined" and application.status != "Selected":
+            raise ValueError("Candidate must reach Selected before confirming Joined.")
 
     now = utcnow()
     application.status = new_stage
@@ -330,7 +390,9 @@ def advance_application_stage(
             ),
             event_type="application_stage_updated",
             notification_title=f"{job.title}: {new_stage}",
-            link_path="/dashboard",
+            link_path=f"/jobs/{job.slug}",
+            related_type="job",
+            related_id=job.id,
         )
 
     db.flush()

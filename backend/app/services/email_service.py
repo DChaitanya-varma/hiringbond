@@ -8,29 +8,42 @@ from app.core.config import settings
 from app.models.entities import EmailOutbox, Notification
 
 
-def _send_via_smtp(recipient_email: str, subject: str, body_text: str, body_html: str) -> bool:
+def _send_via_smtp(recipient_email: str, subject: str, body_text: str, body_html: str) -> tuple[bool, str]:
     if not settings.SMTP_HOST or not settings.SMTP_USER:
-        return False
+        return False, ""
+    effective_from = (
+        settings.SMTP_USER
+        if (not settings.SMTP_FROM or settings.SMTP_FROM.strip() == "noreply@jobbers.local")
+        else settings.SMTP_FROM.strip()
+    )
     msg = EmailMessage()
     msg["Subject"] = subject
-    msg["From"] = settings.SMTP_FROM
+    msg["From"] = effective_from
     msg["To"] = recipient_email
     msg.set_content(body_text)
     msg.add_alternative(body_html, subtype="html")
     try:
-        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=8) as server:
-            server.starttls()
-            if settings.SMTP_PASSWORD:
-                server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
-            server.send_message(msg)
-        return True
-    except Exception:
-        return False
+        if settings.SMTP_PORT == 465:
+            with smtplib.SMTP_SSL(settings.SMTP_HOST, settings.SMTP_PORT, timeout=10) as server:
+                if settings.SMTP_PASSWORD:
+                    server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=10) as server:
+                server.ehlo()
+                server.starttls()
+                server.ehlo()
+                if settings.SMTP_PASSWORD:
+                    server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+                server.send_message(msg)
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
 
 
-def _send_via_resend(recipient_email: str, subject: str, body_text: str, body_html: str) -> bool:
+def _send_via_resend(recipient_email: str, subject: str, body_text: str, body_html: str) -> tuple[bool, str]:
     if not settings.RESEND_API_KEY:
-        return False
+        return False, ""
     try:
         resp = httpx.post(
             "https://api.resend.com/emails",
@@ -42,11 +55,13 @@ def _send_via_resend(recipient_email: str, subject: str, body_text: str, body_ht
                 "html": body_html,
                 "text": body_text,
             },
-            timeout=8.0,
+            timeout=10.0,
         )
-        return resp.status_code in (200, 201)
-    except Exception:
-        return False
+        if resp.status_code in (200, 201):
+            return True, ""
+        return False, f"Resend HTTP {resp.status_code}"
+    except Exception as exc:
+        return False, str(exc)
 
 
 def dispatch_workflow_email(
@@ -59,6 +74,8 @@ def dispatch_workflow_email(
     recipient_user_id: int | None = None,
     notification_title: str | None = None,
     link_path: str = "/dashboard",
+    related_type: str = "",
+    related_id: int | None = None,
 ) -> EmailOutbox:
     safe_body = html.escape(body_text).replace("\n", "<br/>")
     body_html = (
@@ -71,10 +88,27 @@ def dispatch_workflow_email(
     )
 
     delivery_mode = "in_app_outbox"
-    if _send_via_resend(recipient_email, subject, body_text, body_html):
-        delivery_mode = "resend"
-    elif _send_via_smtp(recipient_email, subject, body_text, body_html):
+    delivery_status = "outbox_only"
+    delivery_error = ""
+
+    if settings.SMTP_HOST and settings.SMTP_USER:
+        ok, err = _send_via_smtp(recipient_email, subject, body_text, body_html)
         delivery_mode = "smtp"
+        delivery_status = "sent" if ok else "failed"
+        delivery_error = err
+        if not ok and settings.RESEND_API_KEY:
+            ok_res, err_res = _send_via_resend(recipient_email, subject, body_text, body_html)
+            if ok_res:
+                delivery_mode = "resend"
+                delivery_status = "sent"
+                delivery_error = ""
+            else:
+                delivery_error = f"SMTP: {err} | Resend: {err_res}"
+    elif settings.RESEND_API_KEY:
+        ok, err = _send_via_resend(recipient_email, subject, body_text, body_html)
+        delivery_mode = "resend"
+        delivery_status = "sent" if ok else "failed"
+        delivery_error = err
 
     outbox = EmailOutbox(
         recipient_email=recipient_email,
@@ -84,6 +118,11 @@ def dispatch_workflow_email(
         body_text=body_text,
         event_type=event_type,
         delivery_mode=delivery_mode,
+        delivery_status=delivery_status,
+        delivery_error=delivery_error,
+        related_type=related_type,
+        related_id=related_id,
+        link_path=link_path,
     )
     db.add(outbox)
 

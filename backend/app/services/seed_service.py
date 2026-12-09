@@ -22,10 +22,125 @@ from app.services.ai_service import compute_candidate_match
 from app.services.email_service import dispatch_workflow_email
 
 
-def seed_initial_data(db: Session) -> None:
-    if db.query(MembershipPlan).count() > 0:
-        return
+def _sync_existing_demo_settings(db: Session, plans_data: list[dict]) -> None:
+    """Safely align existing seeded plan copy, company size tiers, and demo accounts with current settings."""
+    plans_by_slug: dict[str, MembershipPlan] = {}
+    for pdata in plans_data:
+        plan = db.query(MembershipPlan).filter(MembershipPlan.slug == pdata["slug"]).first()
+        if plan:
+            plan.features = pdata["features"]
+            plan.pricing_note = pdata["pricing_note"]
+            plan.recommended_for_size = pdata["recommended_for_size"]
+            plans_by_slug[plan.slug] = plan
 
+    size_map = {
+        "astra-ai-labs": ("hiring-partner", "Agency (Any Size)", "Product / Agency"),
+        "finpulse-systems": ("enterprise-employer", "201+", "Product"),
+        "kestrel-cloud-health": ("professional-employer", "11-200", "Startup"),
+    }
+    for slug, (tier_slug, size_val, ctype) in size_map.items():
+        comp = db.query(CompanyProfile).filter(CompanyProfile.slug == slug).first()
+        if comp:
+            comp.membership_tier_slug = tier_slug
+            comp.company_size = size_val
+            comp.company_type = ctype
+
+    # Ensure 4th demo company (Startup Employer 1-10 tier) exists for side-by-side tier demos
+    if not db.query(CompanyProfile).filter(CompanyProfile.slug == "novaseed-labs").first():
+        startup_plan = plans_by_slug.get("startup-employer")
+        existing_u = db.query(User).filter(User.email == "founders@novaseed.io").first()
+        if startup_plan and not existing_u:
+            now = datetime.now(timezone.utc)
+            u = User(
+                email="founders@novaseed.io",
+                password_hash=hash_password("Recruiter@123"),
+                role="recruiter",
+                full_name="Vikram Sethi",
+                credits_balance=startup_plan.monthly_credits,
+            )
+            db.add(u)
+            db.flush()
+            db.add(UserMembership(user_id=u.id, plan_id=startup_plan.id, status="active", started_at=now, expires_at=now + timedelta(days=30)))
+            cp = CompanyProfile(
+                user_id=u.id,
+                slug="novaseed-labs",
+                company_name="NovaSeed Labs",
+                tagline="Developer productivity tooling for early-stage SaaS teams",
+                overview="NovaSeed Labs is a lean 8-person seed startup building local-first developer workflows.",
+                industry="Developer Tools",
+                company_type="Startup",
+                company_size="1-10",
+                website="https://novaseed.example.com",
+                gst_number="29AABCN1122D1Z4",
+                hiring_departments=["Engineering", "Design"],
+                office_locations=["Bengaluru", "Remote"],
+                primary_location="Bengaluru, India",
+                culture="Fast-shipping founding team where engineers own product end-to-end.",
+                benefits=["Founding Equity", "Remote Stipend", "Flexible Hours"],
+                hiring_process=["Portfolio Screen", "Founder Pairing Session", "Final Chat"],
+                hiring_status="Actively Hiring",
+                company_credits=startup_plan.monthly_credits,
+                client_workspaces=["Internal Hiring"],
+                membership_tier_slug=startup_plan.slug,
+                is_featured=False,
+                is_verified=True,
+            )
+            db.add(cp)
+            db.flush()
+            u.company_id = cp.id
+            db.add(
+                JobPosting(
+                    company_id=cp.id,
+                    slug="founding-fullstack-engineer-novaseed",
+                    title="Founding Full-Stack Engineer",
+                    description="Build core React + FastAPI features directly with the founders at NovaSeed Labs.",
+                    responsibilities=[
+                        "Ship end-to-end product features in React, TypeScript, and FastAPI.",
+                        "Talk directly with early design-partner engineering teams.",
+                    ],
+                    required_skills=["React", "TypeScript", "Python", "FastAPI", "PostgreSQL"],
+                    soft_skills=["Ownership", "Rapid Prototyping"],
+                    qualification_criteria="1-3 years building web applications cleanly.",
+                    screening_questions=["Share a product or tool you built from zero to launch."],
+                    salary_min_inr=1200000,
+                    salary_max_inr=1800000,
+                    location="Bengaluru, India",
+                    work_mode="Hybrid",
+                    experience_min_years=1,
+                    experience_max_years=3,
+                    experience_level="Mid-Level",
+                    employment_type="Full-Time",
+                    industry="Developer Tools",
+                    department="Engineering",
+                    job_role="Full-Stack Engineer",
+                    deposit_amount_inr=0,
+                    response_buffer_hours=72,
+                    min_ats_score=50,
+                    is_recommended=True,
+                )
+            )
+
+    # Ensure seeded candidate projects/consent defaults stay up to date cleanly
+    sneha = db.query(CandidateProfile).filter(CandidateProfile.slug == "sneha-iyer").first()
+    if sneha and not sneha.projects:
+        sneha.projects = [
+            {
+                "title": "Merchant KYC Drop-Off Analyzer",
+                "description": "SQL + Figma experiment framework lifting B2B onboarding completion by 18%.",
+                "technologies": ["SQL", "Figma", "A/B Testing", "FinTech"],
+                "github_url": "",
+                "live_url": "https://snehaiyer.pm/kyc-case-study",
+            }
+        ]
+        sneha.completion_score = 90
+
+    for j in db.query(JobPosting).filter(JobPosting.min_ats_score == 0).all():
+        j.min_ats_score = 50
+
+    db.commit()
+
+
+def seed_initial_data(db: Session) -> None:
     now = datetime.now(timezone.utc)
 
     # 1. Membership Plans (Candidate & Company - Demo Editable Pricing)
@@ -125,9 +240,9 @@ def seed_initial_data(db: Session) -> None:
             "pricing_note": "Suggested demo price (unconfirmed · editable in Admin)",
             "is_featured_tier": True,
             "features": [
-                "150 AI credits / month across optional career tools",
-                "Multiple resume versions & deeper career insights",
-                "Interview practice & personalized job suggestions",
+                "150 AI credits / month across dedicated Gemini & OpenAI tools",
+                "Multiple resume versions & deep Gemini resume review + skill-gap coaching",
+                "Exclusive Interactive JD-based Interview Prep (round-by-round Q&A + answer scoring)",
             ],
         },
         {
@@ -151,8 +266,8 @@ def seed_initial_data(db: Session) -> None:
             "is_featured_tier": False,
             "features": [
                 "Company-owned subscription (up to 2 HR seats, 3 active jobs)",
-                "All applicants to own jobs remain visible",
-                "Modest candidate sourcing allowance (15)",
+                "Direct manual applicant review (no automated ATS gating) + OpenAI JD helper",
+                "Modest candidate sourcing allowance (15 opted-in candidates)",
             ],
         },
         {
@@ -176,8 +291,8 @@ def seed_initial_data(db: Session) -> None:
             "is_featured_tier": False,
             "features": [
                 "Shared company seats (up to 6 HR users, 15 active jobs)",
-                "Broader candidate sourcing & explainable AI match breakdowns",
-                "Interview scheduling & hiring reports",
+                "Automated ATS scoring for ALL applicants to own jobs (NVIDIA Perplexity + skill/project match)",
+                "Interactive interview scheduling, reschedule/feedback loop & LinkedIn-style top-10 discovery",
             ],
         },
         {
@@ -201,8 +316,8 @@ def seed_initial_data(db: Session) -> None:
             "is_featured_tier": True,
             "features": [
                 "Up to 25 shared HR seats & 50 active jobs",
-                "Department-level permissions & bulk workflows",
-                "Advanced analytics, audit history & integrations",
+                "Threshold ATS filtering (up to 25 ranked applicants/job above custom Min ATS %) + OpenAI JD helper",
+                "Full interview lifecycle management, department workflows & audit history",
             ],
         },
         {
@@ -226,11 +341,15 @@ def seed_initial_data(db: Session) -> None:
             "is_featured_tier": True,
             "features": [
                 "Multiple client workspaces & client-specific pipelines",
-                "Recruiter collaboration (up to 50 seats) & source tracking",
-                "Unlimited active jobs across client accounts",
+                "Threshold ATS filtering (25/job above custom Min ATS %) + NVIDIA Perplexity project-skill evaluation",
+                "Recruiter collaboration (up to 50 seats) & unlimited active jobs across client accounts",
             ],
         },
     ]
+
+    if db.query(MembershipPlan).count() > 0:
+        _sync_existing_demo_settings(db, plans_data)
+        return
 
     plans_by_slug: dict[str, MembershipPlan] = {}
     for p in plans_data:
@@ -261,8 +380,8 @@ def seed_initial_data(db: Session) -> None:
             "tagline": "Applied foundation models & enterprise agent infrastructure",
             "overview": "Astra AI Labs builds production AI/ML platforms across Bengaluru and Hyderabad with transparent, milestone-backed hiring.",
             "industry": "AI & Machine Learning",
-            "company_type": "Product",
-            "company_size": "201-500",
+            "company_type": "Recruiter / Agency",
+            "company_size": "Agency (Any Size)",
             "website": "https://astra-ai.example.com",
             "gst_number": "29AABCA1234F1Z5",
             "hiring_departments": ["Engineering", "AI Research", "Product"],
@@ -284,7 +403,7 @@ def seed_initial_data(db: Session) -> None:
             "overview": "FinPulse powers high-throughput payment rails and compliance analytics for 4,000+ Indian enterprises.",
             "industry": "FinTech",
             "company_type": "Product",
-            "company_size": "51-200",
+            "company_size": "201+",
             "website": "https://finpulse.example.com",
             "gst_number": "27AABCF9876K1Z2",
             "hiring_departments": ["Engineering", "Finance Ops", "Risk & Data"],
@@ -306,7 +425,7 @@ def seed_initial_data(db: Session) -> None:
             "overview": "Kestrel digitizes diagnostic labs and care coordination across Tier-1 and Tier-2 hospitals.",
             "industry": "Healthcare Tech",
             "company_type": "Startup",
-            "company_size": "11-50",
+            "company_size": "11-200",
             "website": "https://kestrelhealth.example.com",
             "gst_number": "29AABCK4321M1Z8",
             "hiring_departments": ["Engineering", "Clinical Operations", "Product Design"],
@@ -315,6 +434,28 @@ def seed_initial_data(db: Session) -> None:
             "culture": "Patient-centric engineering with compassionate cross-functional collaboration.",
             "benefits": ["Flexible Hours", "Health Cover for Parents", "Annual Offsite"],
             "hiring_process": ["Profile Review", "Case Study / Code Pairing", "HR Interview"],
+            "hiring_status": "Actively Hiring",
+            "is_featured": False,
+        },
+        {
+            "email": "founders@novaseed.io",
+            "full_name": "Vikram Sethi",
+            "plan_slug": "startup-employer",
+            "company_name": "NovaSeed Labs",
+            "slug": "novaseed-labs",
+            "tagline": "Developer productivity tooling for early-stage SaaS teams",
+            "overview": "NovaSeed Labs is a lean 8-person seed startup building local-first developer workflows.",
+            "industry": "Developer Tools",
+            "company_type": "Startup",
+            "company_size": "1-10",
+            "website": "https://novaseed.example.com",
+            "gst_number": "29AABCN1122D1Z4",
+            "hiring_departments": ["Engineering", "Design"],
+            "office_locations": ["Bengaluru", "Remote"],
+            "primary_location": "Bengaluru, India",
+            "culture": "Fast-shipping founding team where engineers own product end-to-end.",
+            "benefits": ["Founding Equity", "Remote Stipend", "Flexible Hours"],
+            "hiring_process": ["Portfolio Screen", "Founder Pairing Session", "Final Chat"],
             "hiring_status": "Actively Hiring",
             "is_featured": False,
         },
@@ -493,7 +634,15 @@ def seed_initial_data(db: Session) -> None:
             "linkedin_url": "https://linkedin.com/in/sneha-iyer-demo",
             "github_url": "",
             "portfolio_url": "https://snehaiyer.pm",
-            "projects": [],
+            "projects": [
+                {
+                    "title": "Merchant KYC Drop-Off Analyzer",
+                    "description": "SQL + Figma experiment framework lifting B2B onboarding completion by 18%.",
+                    "technologies": ["SQL", "Figma", "A/B Testing", "FinTech"],
+                    "github_url": "",
+                    "live_url": "https://snehaiyer.pm/kyc-case-study",
+                }
+            ],
             "work_history": [
                 {"company": "CredOrbit", "role": "Product Manager", "duration": "2022 - Present"},
             ],
@@ -579,6 +728,7 @@ def seed_initial_data(db: Session) -> None:
             "job_role": "AI Platform Engineer",
             "deposit_amount_inr": 10000,
             "response_buffer_hours": 72,
+            "min_ats_score": 55,
             "is_recommended": True,
         },
         {
@@ -719,7 +869,37 @@ def seed_initial_data(db: Session) -> None:
             "job_role": "Operations Analyst",
             "deposit_amount_inr": 2000,
             "response_buffer_hours": 48,
+            "min_ats_score": 45,
             "is_recommended": False,
+        },
+        {
+            "company": company_objs[3],
+            "slug": "founding-fullstack-engineer-novaseed",
+            "title": "Founding Full-Stack Engineer",
+            "description": "Build core React + FastAPI features directly with the founders at NovaSeed Labs.",
+            "responsibilities": [
+                "Ship end-to-end product features in React, TypeScript, and FastAPI.",
+                "Talk directly with early design-partner engineering teams.",
+            ],
+            "required_skills": ["React", "TypeScript", "Python", "FastAPI", "PostgreSQL"],
+            "soft_skills": ["Ownership", "Rapid Prototyping"],
+            "qualification_criteria": "1-3 years building web applications cleanly.",
+            "screening_questions": ["Share a product or tool you built from zero to launch."],
+            "salary_min_inr": 1200000,
+            "salary_max_inr": 1800000,
+            "location": "Bengaluru, India",
+            "work_mode": "Hybrid",
+            "experience_min_years": 1,
+            "experience_max_years": 3,
+            "experience_level": "Mid-Level",
+            "employment_type": "Full-Time",
+            "industry": "Developer Tools",
+            "department": "Engineering",
+            "job_role": "Full-Stack Engineer",
+            "deposit_amount_inr": 0,
+            "response_buffer_hours": 72,
+            "min_ats_score": 50,
+            "is_recommended": True,
         },
     ]
 
@@ -790,6 +970,66 @@ def seed_initial_data(db: Session) -> None:
             interviewer_name="Siddharth Rao (Principal AI Architect)",
             notes="Deep dive into distributed FastAPI systems and LLM evaluation metrics.",
             status="scheduled",
+            candidate_response="pending",
+        )
+    )
+
+    # Seed Kabir -> Junior ML & Data Engineer application + interview for interactive confirm/reschedule demos
+    mkab = compute_candidate_match(candidate_objs[2], job_objs[1])
+    app_kabir = Application(
+        job_id=job_objs[1].id,
+        candidate_id=candidate_objs[2].id,
+        status="Technical Interview",
+        cover_note="Built ResumeRanker NLP using Python, FastAPI, and React during my final year capstone.",
+        resume_url=candidate_objs[2].resume_url,
+        ai_match_score=mkab["score"],
+        ai_match_summary=mkab["summary"],
+        stage_history=[
+            {"stage": "Applied", "actor_role": "candidate", "note": "Deposit INR 2,000 held in escrow.", "timestamp": (now - timedelta(days=3)).isoformat()},
+            {"stage": "Technical Interview", "actor_role": "recruiter", "note": "Invited for practical Python & SQL pairing.", "timestamp": (now - timedelta(days=1)).isoformat()},
+        ],
+        last_company_action_at=now - timedelta(days=1),
+        response_deadline_at=now + timedelta(days=2),
+    )
+    db.add(app_kabir)
+    db.flush()
+    pay_kabir = PaymentOrder(
+        order_code="RZP_SIM_SEED003",
+        user_id=candidate_objs[2].user_id,
+        purpose="job_deposit",
+        reference_id=app_kabir.id,
+        amount_inr=job_objs[1].deposit_amount_inr,
+        qr_payload="upi://pay?pa=jobbers.escrow@razorpay&am=2000&tr=RZP_SIM_SEED003",
+        status="held_in_escrow",
+        paid_at=now - timedelta(days=3),
+    )
+    db.add(pay_kabir)
+    db.flush()
+    db.add(
+        DepositEscrow(
+            application_id=app_kabir.id,
+            job_id=job_objs[1].id,
+            candidate_user_id=candidate_objs[2].user_id,
+            company_id=company_objs[0].id,
+            payment_order_id=pay_kabir.id,
+            amount_inr=job_objs[1].deposit_amount_inr,
+            escrow_status="held",
+        )
+    )
+    db.add(
+        Interview(
+            application_id=app_kabir.id,
+            job_id=job_objs[1].id,
+            company_id=company_objs[0].id,
+            candidate_user_id=candidate_objs[2].user_id,
+            round_type="Technical Interview",
+            scheduled_at=now + timedelta(days=3),
+            duration_minutes=45,
+            meeting_link_or_location="https://meet.jobbers.local/astra-ml-kabir",
+            interviewer_name="Meera Nair (Hiring Lead)",
+            notes="Hands-on FastAPI endpoint + SQL debugging pairing.",
+            status="scheduled",
+            candidate_response="pending",
         )
     )
 
@@ -852,6 +1092,24 @@ def seed_initial_data(db: Session) -> None:
             cons="System design round is thorough, so prepare edge cases well.",
             interview_experience="Positive",
             verified_stage="Joined",
+        )
+    )
+    db.add(
+        Interview(
+            application_id=app2.id,
+            job_id=job_objs[2].id,
+            company_id=company_objs[1].id,
+            candidate_user_id=candidate_objs[1].user_id,
+            round_type="Technical Interview",
+            scheduled_at=now - timedelta(days=10),
+            duration_minutes=60,
+            meeting_link_or_location="https://meet.jobbers.local/finpulse-priya",
+            interviewer_name="Rohan Kulkarni",
+            notes="React state architecture & escrow idempotency review.",
+            status="completed",
+            candidate_response="confirmed",
+            feedback="Strong React architecture, accessible checkout state transitions, and crisp TypeScript types.",
+            interview_score=9,
         )
     )
 

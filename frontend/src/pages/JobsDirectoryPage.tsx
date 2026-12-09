@@ -1,13 +1,15 @@
 import { useEffect, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import { Filter, MapPin, ShieldCheck } from "lucide-react";
+import { CheckCircle2, Filter, Lock, MapPin, ShieldCheck } from "lucide-react";
 import { apiRequest, formatINR, formatLPA } from "../api/client";
 import { Layout } from "../components/Layout";
 import { MembershipBadge } from "../components/PipelineStepper";
 import { SeoHead } from "../components/SeoHead";
+import { useAuth } from "../context/AuthContext";
 import type { JobItem } from "../types";
 
 export function JobsDirectoryPage() {
+  const { user } = useAuth();
   const [searchParams] = useSearchParams();
   const { industry: routeIndustry, location: routeLocation } = useParams();
 
@@ -23,27 +25,60 @@ export function JobsDirectoryPage() {
   const [minSalary, setMinSalary] = useState("");
 
   const [jobs, setJobs] = useState<JobItem[]>([]);
+  const [myAppByJob, setMyAppByJob] = useState<Record<number, string>>({});
+  const [blockedMsg, setBlockedMsg] = useState("");
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    setLoading(true);
-    apiRequest<{ total: number; items: JobItem[] }>("/directories/jobs", {
-      query: {
-        keyword,
-        job_role: jobRole,
-        industry,
-        department,
-        skill,
-        location,
-        work_mode: workMode,
-        employment_type: employmentType,
-        experience_level: experienceLevel,
-        min_salary: minSalary || undefined,
-      },
-    })
-      .then((res) => setJobs(res.items))
-      .finally(() => setLoading(false));
-  }, [keyword, jobRole, industry, department, skill, location, workMode, employmentType, experienceLevel, minSalary]);
+    if (user?.role === "candidate") {
+      apiRequest<any[]>("/applications/mine")
+        .then((apps) => {
+          const map: Record<number, string> = {};
+          apps.forEach((a) => {
+            map[a.job_id] = a.status;
+          });
+          setMyAppByJob(map);
+        })
+        .catch(() => {});
+    } else {
+      setMyAppByJob({});
+    }
+  }, [user?.role]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      setLoading(true);
+      setBlockedMsg("");
+      apiRequest<{ total: number; items: JobItem[] }>("/directories/jobs", {
+        query: {
+          keyword,
+          job_role: jobRole,
+          industry,
+          department,
+          skill,
+          location,
+          work_mode: workMode,
+          employment_type: employmentType,
+          experience_level: experienceLevel,
+          min_salary: minSalary || undefined,
+        },
+      })
+        .then((res) => {
+          if (!cancelled) setJobs(res.items);
+        })
+        .catch((err: Error) => {
+          if (!cancelled) setBlockedMsg(err.message);
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+    }, 250);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [keyword, jobRole, industry, department, skill, location, workMode, employmentType, experienceLevel, minSalary, user?.role]);
 
   const pageTitle = routeIndustry
     ? `${routeIndustry} Jobs & Openings`
@@ -80,6 +115,19 @@ export function JobsDirectoryPage() {
         </div>
 
         <div className="mt-6 grid gap-6 lg:grid-cols-12">
+          {blockedMsg ? (
+            <div className="lg:col-span-12 flex items-start gap-3 rounded-2xl border border-amber-300 bg-amber-50 p-6 text-sm text-amber-900">
+              <Lock className="mt-0.5 h-5 w-5 shrink-0" />
+              <div>
+                <p className="font-grotesk font-bold">Recruiter Job Isolation Active</p>
+                <p className="mt-1 text-xs">{blockedMsg}</p>
+                <Link to="/dashboard" className="mt-3 inline-block rounded-lg bg-[#0B0F17] px-3 py-1.5 text-xs font-semibold text-white">
+                  View My Company Jobs &amp; Candidate Recommendations →
+                </Link>
+              </div>
+            </div>
+          ) : (
+          <>
           {/* Custom Filter Sidebar */}
           <aside className="editorial-card h-fit space-y-4 p-5 lg:col-span-3">
             <div className="flex items-center justify-between">
@@ -213,15 +261,31 @@ export function JobsDirectoryPage() {
                     </div>
                     <Link
                       to={`/jobs/${job.slug}`}
-                      className="rounded-xl bg-[#0B0F17] px-4 py-2 font-grotesk text-xs font-semibold text-white hover:bg-[#0F766E]"
+                      className={`rounded-xl px-4 py-2 font-grotesk text-xs font-semibold ${
+                        myAppByJob[job.id] === "Pending Payment"
+                          ? "bg-amber-600 text-white"
+                          : myAppByJob[job.id]
+                          ? "inline-flex items-center gap-1 border border-emerald-200 bg-emerald-50 text-emerald-800"
+                          : "bg-[#0B0F17] text-white hover:bg-[#0F766E]"
+                      }`}
                     >
-                      Inspect &amp; Apply →
+                      {myAppByJob[job.id] === "Pending Payment" ? (
+                        "Resume Deposit Checkout →"
+                      ) : myAppByJob[job.id] ? (
+                        <>
+                          <CheckCircle2 className="h-3.5 w-3.5" /> {myAppByJob[job.id]}
+                        </>
+                      ) : (
+                        "Inspect & Apply →"
+                      )}
                     </Link>
                   </div>
                 </div>
               ))
             )}
           </div>
+          </>
+          )}
         </div>
       </div>
     </Layout>

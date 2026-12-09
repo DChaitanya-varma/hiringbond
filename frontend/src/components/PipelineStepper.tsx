@@ -4,7 +4,6 @@ const MAIN_STAGES = [
   "Applied",
   "Under Review",
   "Shortlisted",
-  "Assessment",
   "Technical Interview",
   "HR Interview",
   "Selected",

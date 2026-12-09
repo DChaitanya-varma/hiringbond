@@ -4,7 +4,8 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.security import require_roles
 from app.models.entities import CandidateProfile, CareerArticle, MembershipPlan, User, UserMembership
-from app.schemas.common import ArticleCreateRequest, PlanAdminUpdateRequest, VerifyCandidateRequest
+from app.schemas.common import AdminArticleDraftRequest, ArticleCreateRequest, PlanAdminUpdateRequest, VerifyCandidateRequest
+from app.services.ai_service import draft_admin_career_article
 from app.services.email_service import dispatch_workflow_email
 from app.services.workflow_service import unique_slug
 
@@ -105,3 +106,12 @@ def publish_career_article(
     db.commit()
     db.refresh(article)
     return {"id": article.id, "slug": article.slug, "title": article.title}
+
+
+@router.post("/articles/draft-ai")
+def admin_draft_career_article(
+    body: AdminArticleDraftRequest,
+    current_user: User = Depends(require_roles("admin")),
+):
+    """Admin editorial helper routed to OpenAI (with local fallback)."""
+    return draft_admin_career_article(topic=body.topic, category=body.category)

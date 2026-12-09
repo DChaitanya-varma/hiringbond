@@ -24,21 +24,32 @@ export function CandidatesDirectoryPage() {
 
   useEffect(() => {
     if (!user) return;
-    setError("");
-    apiRequest<{ total: number; items: CandidateCard[] }>("/directories/candidates", {
-      query: {
-        keyword,
-        skill,
-        experience_level: experienceLevel,
-        education,
-        certification,
-        location,
-        availability,
-        verified_only: verifiedOnly || undefined,
-      },
-    })
-      .then((res) => setCandidates(res.items))
-      .catch((err: Error) => setError(err.message));
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      setError("");
+      apiRequest<{ total: number; items: CandidateCard[] }>("/directories/candidates", {
+        query: {
+          keyword,
+          skill,
+          experience_level: experienceLevel,
+          education,
+          certification,
+          location,
+          availability,
+          verified_only: verifiedOnly || undefined,
+        },
+      })
+        .then((res) => {
+          if (!cancelled) setCandidates(res.items);
+        })
+        .catch((err: Error) => {
+          if (!cancelled) setError(err.message);
+        });
+    }, 250);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [user, keyword, skill, experienceLevel, education, certification, location, availability, verifiedOnly]);
 
   return (

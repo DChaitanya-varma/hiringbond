@@ -1,11 +1,13 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+from pathlib import Path
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import inspect
 
 from app.core.config import settings
-from app.core.database import Base, SessionLocal, engine
+from app.core.database import Base, SessionLocal, engine, ensure_schema_columns
 from app.models import entities  # noqa: F401
 from app.routers import (
     admin,
@@ -31,6 +33,7 @@ async def lifespan(app: FastAPI):
     missing_tables = [t for t in Base.metadata.sorted_tables if t.name not in existing_tables]
     if missing_tables:
         Base.metadata.create_all(bind=engine, tables=missing_tables)
+    ensure_schema_columns(engine)
     db = SessionLocal()
     try:
         seed_initial_data(db)
@@ -74,3 +77,26 @@ app.include_router(admin.router, prefix=api_prefix)
 @app.get("/health")
 def health_check():
     return {"status": "ok", "database_engine": engine.dialect.name}
+
+
+FRONTEND_DIST = Path(__file__).resolve().parents[3] / "frontend" / "dist"
+if (FRONTEND_DIST / "assets").is_dir():
+    app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIST / "assets")), name="frontend_assets")
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+def serve_spa_fallback(full_path: str):
+    if full_path.startswith(("api/", "uploads/", "docs", "redoc", "openapi.json", "health")):
+        raise HTTPException(status_code=404, detail="Not Found")
+    if FRONTEND_DIST.is_dir():
+        candidate_file = (FRONTEND_DIST / full_path).resolve()
+        try:
+            candidate_file.relative_to(FRONTEND_DIST.resolve())
+            if candidate_file.is_file():
+                return FileResponse(str(candidate_file))
+        except ValueError:
+            pass
+        index_file = FRONTEND_DIST / "index.html"
+        if index_file.is_file():
+            return FileResponse(str(index_file))
+    raise HTTPException(status_code=404, detail="Not Found")

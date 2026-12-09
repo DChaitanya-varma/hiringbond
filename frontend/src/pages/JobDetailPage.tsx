@@ -14,17 +14,21 @@ export function JobDetailPage() {
   const { user, refreshUser } = useAuth();
   const navigate = useNavigate();
 
-  const [job, setJob] = useState<JobItem | null>(null);
+  const [job, setJob] = useState<(JobItem & { my_application?: { id: number; status: string; pending_order?: any } }) | null>(null);
   const [coverNote, setCoverNote] = useState("");
   const [qrOrder, setQrOrder] = useState<QrOrderPayload | null>(null);
   const [msg, setMsg] = useState("");
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
+  const loadJob = () => {
     if (!slug) return;
-    apiRequest<JobItem>(`/jobs/${slug}`).then(setJob).catch((e) => setErr(e.message));
-  }, [slug]);
+    apiRequest<any>(`/jobs/${slug}`).then(setJob).catch((e) => setErr(e.message));
+  };
+
+  useEffect(() => {
+    loadJob();
+  }, [slug, user?.id]);
 
   const handleApply = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -225,8 +229,30 @@ export function JobDetailPage() {
               <div className="mt-4 rounded-xl bg-[#F6F4EF] p-4 text-xs text-[#525B6C]">
                 Recruiters manage applications from the Hiring Dashboard. Switch to a Candidate account to test applying.
               </div>
+            ) : job.my_application && job.my_application.status !== "Pending Payment" ? (
+              <div className="mt-4 space-y-3">
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-xs font-semibold text-emerald-900">
+                  <p className="flex items-center gap-1.5 text-sm">
+                    <CheckCircle2 className="h-4 w-4" /> Applied ({job.my_application.status})
+                  </p>
+                  <p className="mt-1 font-normal text-emerald-800">
+                    Your application has been submitted. Track every stage and deposit status on your Dashboard.
+                  </p>
+                </div>
+                <Link
+                  to="/dashboard"
+                  className="flex w-full items-center justify-center rounded-xl bg-[#0B0F17] py-3 font-grotesk text-xs font-semibold text-white"
+                >
+                  Track Application in Dashboard →
+                </Link>
+              </div>
             ) : (
               <form onSubmit={handleApply} className="mt-4 space-y-3">
+                {job.my_application?.status === "Pending Payment" && (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+                    Application is <strong>Pending Payment</strong>. Complete the simulated deposit step below to mark this job as Applied.
+                  </div>
+                )}
                 <div>
                   <label className="text-xs font-semibold text-[#12161F]">Cover Note &amp; Screening Answers</label>
                   <textarea
@@ -244,9 +270,11 @@ export function JobDetailPage() {
                 >
                   <ShieldCheck className="h-4 w-4" />
                   {busy
-                    ? "Preparing Escrow..."
+                    ? "Preparing Simulated Checkout..."
+                    : job.my_application?.status === "Pending Payment"
+                    ? `Resume Simulated Deposit (${formatINR(job.deposit_amount_inr)})`
                     : job.deposit_amount_inr > 0
-                    ? `Apply & Pay ${formatINR(job.deposit_amount_inr)} QR Deposit`
+                    ? `Apply & Complete ${formatINR(job.deposit_amount_inr)} Simulated Deposit`
                     : "Submit Application"}
                 </button>
                 {user?.role === "candidate" && (
@@ -266,10 +294,14 @@ export function JobDetailPage() {
 
       <QrPaymentModal
         order={qrOrder}
-        onClose={() => setQrOrder(null)}
+        onClose={() => {
+          setQrOrder(null);
+          loadJob();
+        }}
         onCompleted={() => {
           setQrOrder(null);
-          setMsg("Escrow deposit confirmed! Your application is now live in your Dashboard.");
+          setMsg("Application is now Applied! Simulated deposit recorded.");
+          loadJob();
           refreshUser();
         }}
       />

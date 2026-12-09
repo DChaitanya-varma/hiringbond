@@ -1,4 +1,14 @@
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || "/api/v1").replace(/\/$/, "");
+const API_ORIGIN = API_BASE.startsWith("http") ? new URL(API_BASE).origin : "";
+
+export function resolveAssetUrl(path?: string | null): string {
+  if (!path) return "";
+  if (path.startsWith("http://") || path.startsWith("https://")) return path;
+  if (API_ORIGIN && (path.startsWith("/uploads/") || path.startsWith("/api/"))) {
+    return `${API_ORIGIN}${path}`;
+  }
+  return path;
+}
 
 export function getToken(): string | null {
   return localStorage.getItem("jobbers_token");
@@ -39,10 +49,19 @@ export async function apiRequest<T = any>(
     finalHeaders["Authorization"] = `Bearer ${token}`;
   }
 
-  const response = await fetch(url, {
-    ...rest,
-    headers: finalHeaders,
-  });
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      ...rest,
+      headers: finalHeaders,
+    });
+  } catch (err: any) {
+    throw new Error(
+      err?.message === "Failed to fetch"
+        ? "Cannot connect to backend API server (port 8000). Check that uvicorn is running."
+        : err?.message || "Network request failed"
+    );
+  }
 
   if (!response.ok) {
     let message = `Request failed (${response.status})`;
