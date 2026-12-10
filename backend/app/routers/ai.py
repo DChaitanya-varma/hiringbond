@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import math
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session, joinedload
@@ -5,7 +6,7 @@ from sqlalchemy.orm import Session, joinedload
 from app.core.database import get_db
 from app.core.security import require_roles
 from app.models.entities import Application, CandidateProfile, JobPosting, User
-from app.routers.jobs import serialize_job
+from app.routers.jobs import get_job_applicant_counts, serialize_job
 from app.schemas.common import (
     AIJobDescRequest,
     AIResumeEnhanceRequest,
@@ -157,6 +158,7 @@ def ai_ats_score_applicants(
                 "experience_years": c.experience_years,
                 "location": c.location,
                 "photo_url": c.photo_url,
+                "resume_url": c.resume_url,
                 "is_verified": c.is_verified,
                 **match,
             }
@@ -165,24 +167,50 @@ def ai_ats_score_applicants(
     scored.sort(key=lambda r: r["score"], reverse=True)
 
     def _attach_nvidia_notes(items: list[dict]) -> list[dict]:
-        if not with_ai_note:
+        if not with_ai_note or not items:
             return items
         app_map = {a.id: a for a in apps}
-        for item in items[:10]:
+        targets = items[:10]
+
+        def _score_one(item: dict) -> None:
             app_obj = app_map.get(item["application_id"])
-            if app_obj:
-                if app_obj.candidate and app_obj.candidate.ai_consent:
-                    nv = evaluate_applicant_ats_with_nvidia(app_obj.candidate, job, item)
-                    item["ats_ai_provider"] = nv["provider"]
-                    item["ats_ai_note"] = nv["ai_ats_note"]
-                else:
-                    matched_sk = ", ".join(item.get("matched_skills") or []) or "none"
-                    matched_pr = ", ".join(p["title"] for p in (item.get("matched_projects") or [])) or "none"
-                    item["ats_ai_provider"] = "local-smart-engine (consent not granted for external AI)"
-                    item["ats_ai_note"] = (
-                        f"Local deterministic ATS review: {item['score']}% match. "
-                        f"Matched skills: {matched_sk}. Matched projects: {matched_pr}."
-                    )
+            if not app_obj:
+                return
+            if app_obj.candidate and app_obj.candidate.ai_consent:
+                nv = evaluate_applicant_ats_with_nvidia(
+                    app_obj.candidate,
+                    job,
+                    item,
+                    candidate_name=item.get("full_name"),
+                )
+                item["ats_ai_provider"] = nv["provider"]
+                item["ats_ai_note"] = nv["ai_ats_note"]
+                item["ats_verdict"] = nv.get("ats_verdict")
+                item["ats_confidence"] = nv.get("ats_confidence")
+                item["shortlist_probability"] = nv.get("shortlist_probability")
+            else:
+                matched_sk = ", ".join(item.get("matched_skills") or []) or "none"
+                matched_pr = ", ".join(p["title"] for p in (item.get("matched_projects") or [])) or "none"
+                item["ats_ai_provider"] = "local-smart-engine (consent not granted for external AI)"
+                item["ats_ai_note"] = (
+                    f"Local deterministic ATS review: {item['score']}% match. "
+                    f"Matched skills: {matched_sk}. Matched projects: {matched_pr}."
+                )
+                item["ats_verdict"] = (
+                    "strong_fit" if item["score"] >= 75 else ("moderate_fit" if item["score"] >= 50 else "weak_fit")
+                )
+                item["ats_confidence"] = item["score"]
+                item["shortlist_probability"] = item["score"]
+
+        # Warm up lazy attributes on main thread before parallel HTTP calls
+        _ = (job.title, job.experience_level, job.work_mode, job.location, job.required_skills)
+        for item in targets:
+            a = app_map.get(item["application_id"])
+            if a and a.candidate:
+                _ = (a.candidate.skills, a.candidate.projects, a.candidate.experience_years, a.candidate.experience_level, a.candidate.ai_consent)
+
+        with ThreadPoolExecutor(max_workers=min(2, len(targets))) as pool:
+            list(pool.map(_score_one, targets))
         return items
 
     if tier_slug == "professional-employer":
@@ -220,6 +248,134 @@ def ai_ats_score_applicants(
     }
 
 
+@router.get("/candidates/{candidate_id}/verify-ats")
+def verify_candidate_resume_ats(
+    candidate_id: int,
+    job_id: int | None = None,
+    application_id: int | None = None,
+    with_ai_note: bool = True,
+    current_user: User = Depends(require_roles("recruiter", "admin")),
+    db: Session = Depends(get_db),
+):
+    """Verify and display the ATS score of a candidate's uploaded resume against a company's job (Professional+ / Enterprise)."""
+    cand = (
+        db.query(CandidateProfile)
+        .options(joinedload(CandidateProfile.user))
+        .filter(CandidateProfile.id == candidate_id)
+        .first()
+    )
+    if not cand:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+
+    tier_slug = "hiring-partner"
+    comp = None
+    if current_user.role == "recruiter":
+        comp = get_user_company(db, current_user)
+        if not comp:
+            raise HTTPException(status_code=404, detail="Company profile not found")
+        tier_slug = comp.membership_tier_slug
+        if tier_slug == "startup-employer":
+            raise HTTPException(
+                status_code=403,
+                detail="Startup Employer does not include AI ATS resume verification. Upgrade to Professional or Enterprise.",
+            )
+
+    jobs_query = db.query(JobPosting)
+    if comp is not None:
+        jobs_query = jobs_query.filter(JobPosting.company_id == comp.id)
+    company_jobs = jobs_query.order_by(JobPosting.created_at.desc()).all()
+    if not company_jobs:
+        raise HTTPException(status_code=400, detail="Post at least one job first to verify candidate resume ATS scores.")
+
+    app_obj = None
+    if application_id is not None:
+        app_obj = db.query(Application).filter(Application.id == application_id).first()
+        if app_obj and app_obj.candidate_id != cand.id:
+            app_obj = None
+        if app_obj and comp and app_obj.job.company_id != comp.id:
+            raise HTTPException(status_code=403, detail="Cannot verify ATS for another company's application")
+
+    target_job = None
+    if job_id is not None:
+        target_job = next((j for j in company_jobs if j.id == job_id), None)
+        if not target_job:
+            raise HTTPException(status_code=403, detail="Job not found in your company postings")
+    elif app_obj is not None:
+        target_job = next((j for j in company_jobs if j.id == app_obj.job_id), None) or app_obj.job
+    if not target_job:
+        target_job = company_jobs[0]
+
+    # Enforce strict isolation: recruiter can verify ATS only if candidate applied to this company OR opted into discovery
+    has_company_application = (
+        db.query(Application)
+        .join(JobPosting, Application.job_id == JobPosting.id)
+        .filter(
+            Application.candidate_id == cand.id,
+            JobPosting.company_id == target_job.company_id,
+            Application.status != "Pending Payment",
+        )
+        .first()
+        is not None
+    )
+    if current_user.role == "recruiter" and not has_company_application and not cand.discoverable:
+        raise HTTPException(
+            status_code=403,
+            detail="Candidate has not applied to your company or opted into candidate discovery.",
+        )
+
+    match = compute_candidate_match(cand, target_job)
+    ai_note_data: dict = {}
+    if with_ai_note:
+        if cand.ai_consent:
+            nv = evaluate_applicant_ats_with_nvidia(
+                cand,
+                target_job,
+                match,
+                candidate_name=cand.user.full_name if cand.user else "",
+            )
+            ai_note_data = {
+                "ats_ai_provider": nv["provider"],
+                "ats_ai_note": nv["ai_ats_note"],
+                "ats_verdict": nv.get("ats_verdict"),
+                "ats_confidence": nv.get("ats_confidence"),
+                "shortlist_probability": nv.get("shortlist_probability"),
+            }
+        else:
+            matched_sk = ", ".join(match.get("matched_skills") or []) or "none"
+            matched_pr = ", ".join(p["title"] for p in (match.get("matched_projects") or [])) or "none"
+            ai_note_data = {
+                "ats_ai_provider": "local-smart-engine (consent not granted for external AI)",
+                "ats_ai_note": (
+                    f"Local deterministic ATS review: {match['score']}% match. "
+                    f"Matched skills: {matched_sk}. Matched projects: {matched_pr}."
+                ),
+                "ats_verdict": (
+                    "strong_fit" if match["score"] >= 75 else ("moderate_fit" if match["score"] >= 50 else "weak_fit")
+                ),
+                "ats_confidence": match["score"],
+                "shortlist_probability": match["score"],
+            }
+
+    threshold = target_job.min_ats_score or 0
+    return {
+        "candidate_id": cand.id,
+        "full_name": cand.user.full_name if cand.user else "",
+        "resume_url": cand.resume_url,
+        "resume_verified": bool(cand.resume_url and match.get("resume_file_analyzed")),
+        "job_id": target_job.id,
+        "job_title": target_job.title,
+        "tier_slug": tier_slug,
+        "min_ats_score": threshold,
+        "meets_threshold": match["score"] >= threshold,
+        "company_jobs": [
+            {"id": j.id, "title": j.title, "min_ats_score": j.min_ats_score or 0}
+            for j in company_jobs
+        ],
+        **match,
+        **ai_note_data,
+    }
+
+
 @router.post("/jobs/{job_id}/ai-under-review")
 def ai_complete_under_review(
     job_id: int,
@@ -252,29 +408,52 @@ def ai_complete_under_review(
     )
 
     reviewed_ids: list[int] = []
-    for app in applied_apps:
+    reviewed_items: list[dict] = []
+
+    def _review_one(item: tuple[Application, str]) -> tuple[Application, dict, str, str]:
+        app, cand_name = item
         c = app.candidate
         match = compute_candidate_match(c, job)
         if c and c.ai_consent:
-            nv = evaluate_applicant_ats_with_nvidia(c, job, match)
-            note = f"AI Under Review ({nv['provider']}): {nv['ai_ats_note']}"
+            nv = evaluate_applicant_ats_with_nvidia(c, job, match, candidate_name=cand_name)
+            prov = nv["provider"]
+            note = f"AI Under Review ({prov}): {nv['ai_ats_note']}"
         else:
-            note = f"ATS Under Review (local-smart-engine, {match['score']}% fit): {match['summary']}"
-        advance_application_stage(
-            db,
-            app,
-            new_stage="Under Review",
-            actor_role=current_user.role,
-            note=note,
-        )
-        reviewed_ids.append(app.id)
+            prov = "local-smart-engine"
+            note = f"ATS Under Review ({prov}, {match['score']}% fit): {match['summary']}"
+        return app, match, prov, note
 
-    if reviewed_ids:
+    if applied_apps:
+        _ = (job.title, job.experience_level, job.work_mode, job.location, job.required_skills)
+        prep = [
+            (a, a.candidate.user.full_name if a.candidate and a.candidate.user else "")
+            for a in applied_apps
+        ]
+        with ThreadPoolExecutor(max_workers=min(2, len(prep))) as pool:
+            outcomes = list(pool.map(_review_one, prep))
+        for app, match, prov, note in outcomes:
+            advance_application_stage(
+                db,
+                app,
+                new_stage="Under Review",
+                actor_role=current_user.role,
+                note=note,
+            )
+            reviewed_ids.append(app.id)
+            reviewed_items.append(
+                {
+                    "application_id": app.id,
+                    "full_name": app.candidate.user.full_name if app.candidate and app.candidate.user else "",
+                    "score": match["score"],
+                    "provider": prov,
+                }
+            )
         db.commit()
     return {
         "job_id": job.id,
         "reviewed_count": len(reviewed_ids),
         "reviewed_application_ids": reviewed_ids,
+        "reviewed_items": reviewed_items,
     }
 
 
@@ -329,14 +508,20 @@ def ai_recommended_jobs_for_candidate(
     if not candidate:
         raise HTTPException(status_code=404, detail="Candidate profile missing")
 
-    open_jobs = db.query(JobPosting).filter(JobPosting.status == "open").all()
+    open_jobs = (
+        db.query(JobPosting)
+        .options(joinedload(JobPosting.company))
+        .filter(JobPosting.status == "open")
+        .all()
+    )
     ranked = recommend_jobs_for_candidate(candidate, open_jobs)
+    app_counts = get_job_applicant_counts(db, [item["job"].id for item in ranked])
     return [
         {
             "recommendation_score": item["recommendation_score"],
             "reasons": item["reasons"],
             "match": item["match"],
-            "job": serialize_job(item["job"]),
+            "job": serialize_job(item["job"], applicant_count=app_counts.get(item["job"].id, 0)),
         }
         for item in ranked
     ]
