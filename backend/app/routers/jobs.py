@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.orm import Session
+from sqlalchemy import func
+from sqlalchemy.orm import Session, joinedload
 
 from app.core.database import get_db
 from app.core.security import get_current_user, get_current_user_optional, require_roles
@@ -11,7 +12,23 @@ from app.services.workflow_service import get_user_company, refund_escrow, uniqu
 router = APIRouter(prefix="/jobs", tags=["Job Posting & Management Workflow"])
 
 
-def serialize_job(job: JobPosting, include_applicant_count: bool = True) -> dict:
+def get_job_applicant_counts(db: Session, job_ids: list[int]) -> dict[int, int]:
+    if not job_ids:
+        return {}
+    rows = (
+        db.query(Application.job_id, func.count(Application.id))
+        .filter(Application.job_id.in_(job_ids))
+        .group_by(Application.job_id)
+        .all()
+    )
+    return {job_id: count for job_id, count in rows}
+
+
+def serialize_job(
+    job: JobPosting,
+    include_applicant_count: bool = True,
+    applicant_count: int | None = None,
+) -> dict:
     company = job.company
     data = {
         "id": job.id,
@@ -55,7 +72,7 @@ def serialize_job(job: JobPosting, include_applicant_count: bool = True) -> dict
         },
     }
     if include_applicant_count:
-        data["applicant_count"] = len(job.applications)
+        data["applicant_count"] = applicant_count if applicant_count is not None else len(job.applications)
     return data
 
 

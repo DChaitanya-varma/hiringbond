@@ -1,8 +1,10 @@
 import json
 import re
+import time
 import httpx
 from app.core.config import settings
 from app.models.entities import CandidateProfile, JobPosting
+from app.services.resume_parser import extract_resume_file_signals
 
 
 def get_ai_provider_routing_map() -> dict:
@@ -72,27 +74,109 @@ def _call_openai(prompt: str) -> tuple[dict | None, str]:
 def _call_nvidia(prompt: str) -> tuple[dict | None, str]:
     if not settings.NVIDIA_API_KEY:
         return None, ""
-    for nv_model in ("perplexity-ai/pplx-decider-v1.3", "nvidia/nemotron-3.5-lightning-30b-a3b", "meta/llama-3.1-70b-instruct"):
+    for nv_model in ("nvidia/nemotron-3.5-lightning-30b-a3b", "nvidia/nemotron-3.5-bolt-e4b"):
         try:
+            payload: dict = {
+                "model": nv_model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.2,
+                "max_tokens": 900,
+            }
+            if "lightning" in nv_model:
+                payload["chat_template_kwargs"] = {"enable_thinking": False}
             resp = httpx.post(
                 "https://integrate.api.nvidia.com/v1/chat/completions",
                 headers={"Authorization": f"Bearer {settings.NVIDIA_API_KEY}"},
-                json={
-                    "model": nv_model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.2,
-                    "max_tokens": 900,
-                },
-                timeout=18.0,
+                json=payload,
+                timeout=httpx.Timeout(8.0, connect=3.0),
             )
             if resp.status_code == 200:
-                text = resp.json()["choices"][0]["message"]["content"]
+                msg_obj = resp.json()["choices"][0]["message"]
+                text = msg_obj.get("content") or msg_obj.get("reasoning_content") or ""
                 match = re.search(r"\{.*\}", text, re.S)
                 if match:
                     return json.loads(match.group(0)), f"nvidia ({nv_model})"
         except Exception:
             pass
     return None, ""
+
+
+def _call_nvidia_perplexity_decider(
+    candidate: CandidateProfile,
+    job: JobPosting,
+    base_match: dict,
+    *,
+    candidate_name: str | None = None,
+) -> dict | None:
+    """Call NVIDIA NIM Perplexity Decider v1.3 (/v1/decisions) for structured ATS classification & shortlist probability."""
+    if not settings.NVIDIA_API_KEY:
+        return None
+    cand_name = candidate_name or (candidate.user.full_name if candidate.user else "Applicant")
+    proj_titles = ", ".join(p.get("title", "") for p in (candidate.projects or []) if p.get("title")) or "None listed"
+    state = (
+        f"Role: {job.title} ({job.experience_level}, {job.work_mode}, {job.location}). "
+        f"Required Skills: {', '.join(job.required_skills or [])}. "
+        f"Candidate: {cand_name} ({candidate.experience_years:g} yrs, "
+        f"{candidate.experience_level}). Skills: {', '.join(candidate.skills or [])}. "
+        f"Matched Skills: {', '.join(base_match.get('matched_skills') or []) or 'None'}. "
+        f"Missing Skills: {', '.join(base_match.get('missing_skills') or []) or 'None'}. "
+        f"Portfolio Projects: {proj_titles}. Base Fit Score: {base_match.get('score', 0)}%."
+    )
+    payload = {
+        "model": "perplexity-ai/pplx-decider-v1.3",
+        "state": state,
+        "questions": {
+            "fit_tier": {
+                "type": "choice",
+                "instructions": "Classify overall candidate ATS alignment against required skills and projects.",
+                "criteria": {
+                    "strong_fit": "Covers most required skills, relevant portfolio projects, and experience level.",
+                    "moderate_fit": "Covers core baseline skills with 1-3 learnable gaps.",
+                    "weak_fit": "Missing most core role skills or experience alignment.",
+                },
+            },
+            "shortlist_recommended": {
+                "type": "noul",
+                "instructions": "Should the hiring team shortlist this applicant for Technical or HR interview?",
+                "criteria": {
+                    "true": "Sufficient skill and project match to warrant interview.",
+                    "false": "Insufficient overlap for this specific role.",
+                },
+            },
+        },
+    }
+    for attempt in range(2):
+        try:
+            resp = httpx.post(
+                "https://integrate.api.nvidia.com/v1/decisions",
+                headers={"Authorization": f"Bearer {settings.NVIDIA_API_KEY}"},
+                json=payload,
+                timeout=httpx.Timeout(7.0, connect=2.5),
+            )
+            if resp.status_code == 200:
+                answers = resp.json().get("answers") or {}
+                tier_ans = answers.get("fit_tier") or {}
+                shortlist_ans = answers.get("shortlist_recommended") or {}
+                choice = tier_ans.get("choice") or (
+                    "strong_fit" if base_match["score"] >= 75 else ("moderate_fit" if base_match["score"] >= 50 else "weak_fit")
+                )
+                conf = round(float(tier_ans.get("confidence", 0.75)) * 100)
+                prob = round(float(shortlist_ans.get("noul", 0.5)) * 100)
+                return {
+                    "provider": "nvidia (perplexity-ai/pplx-decider-v1.3)",
+                    "ats_verdict": choice,
+                    "ats_confidence": conf,
+                    "shortlist_probability": prob,
+                }
+            if resp.status_code in (429, 502, 503, 504) and attempt == 0:
+                time.sleep(0.3)
+                continue
+            break
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.2)
+                continue
+    return None
 
 
 def _call_anthropic(prompt: str) -> tuple[dict | None, str]:
@@ -237,6 +321,17 @@ def compute_candidate_match(candidate: CandidateProfile, job: JobPosting) -> dic
     req_skills = [s.strip() for s in (job.required_skills or []) if s.strip()]
     req_lower = {s.lower() for s in req_skills}
 
+    resume_signals = extract_resume_file_signals(candidate.resume_url or "")
+    resume_lower_text = resume_signals.get("lower_text", "")
+    resume_matched_skills: list[str] = []
+    if resume_lower_text:
+        for sk in resume_signals.get("skills") or []:
+            cand_skills.setdefault(sk.lower(), sk)
+        for r in req_skills:
+            if re.search(rf"(?<!\w){re.escape(r.lower())}(?!\w)", resume_lower_text):
+                cand_skills.setdefault(r.lower(), r)
+                resume_matched_skills.append(r)
+
     matched = [s for s in req_skills if s.lower() in cand_skills]
     missing = [s for s in req_skills if s.lower() not in cand_skills]
 
@@ -262,6 +357,8 @@ def compute_candidate_match(candidate: CandidateProfile, job: JobPosting) -> dic
     project_score = min(15.0, project_ratio * 15.0 + (3.0 if matched_projects else 0.0))
 
     exp = float(candidate.experience_years or 0)
+    if exp == 0 and resume_signals.get("experience_years"):
+        exp = float(resume_signals["experience_years"])
     if job.experience_min_years <= exp <= job.experience_max_years:
         exp_score = 22
         exp_fit = "Exact experience match"
@@ -300,6 +397,9 @@ def compute_candidate_match(candidate: CandidateProfile, job: JobPosting) -> dic
         "matched_skills": matched,
         "missing_skills": missing,
         "matched_projects": matched_projects,
+        "resume_file_analyzed": bool(resume_lower_text),
+        "resume_filename": resume_signals.get("filename", ""),
+        "resume_matched_skills": resume_matched_skills,
         "experience_fit": exp_fit,
         "salary_fit": sal_fit,
         "reasons": reasons,
@@ -307,12 +407,44 @@ def compute_candidate_match(candidate: CandidateProfile, job: JobPosting) -> dic
     }
 
 
-def evaluate_applicant_ats_with_nvidia(candidate: CandidateProfile, job: JobPosting, base_match: dict) -> dict:
+def evaluate_applicant_ats_with_nvidia(
+    candidate: CandidateProfile,
+    job: JobPosting,
+    base_match: dict,
+    *,
+    candidate_name: str | None = None,
+) -> dict:
     """ATS Scoring Evaluator -> Routed to NVIDIA Perplexity Decider v1.3 first."""
+    fallback_verdict = (
+        "strong_fit" if base_match["score"] >= 75 else ("moderate_fit" if base_match["score"] >= 50 else "weak_fit")
+    )
     if not candidate.ai_consent:
         return {
             "provider": "local-deterministic-ats (candidate external AI consent not granted)",
             "ai_ats_note": base_match["summary"],
+            "ats_verdict": fallback_verdict,
+            "ats_confidence": base_match["score"],
+            "shortlist_probability": base_match["score"],
+        }
+
+    decider = _call_nvidia_perplexity_decider(candidate, job, base_match, candidate_name=candidate_name)
+    matched_skills = ", ".join(base_match.get("matched_skills") or []) or "none"
+    missing_skills = ", ".join(base_match.get("missing_skills") or []) or "none"
+    matched_projs = ", ".join(p.get("title", "") for p in (base_match.get("matched_projects") or [])) or "none"
+
+    if decider:
+        verdict_label = decider["ats_verdict"].replace("_", " ").title()
+        note = (
+            f"Perplexity Decider classifies as {verdict_label} ({decider['ats_confidence']}% confidence, "
+            f"{decider['shortlist_probability']}% shortlist score). "
+            f"Matched skills: {matched_skills}; projects: {matched_projs}; gaps: {missing_skills}."
+        )
+        return {
+            "provider": decider["provider"],
+            "ai_ats_note": note,
+            "ats_verdict": decider["ats_verdict"],
+            "ats_confidence": decider["ats_confidence"],
+            "shortlist_probability": decider["shortlist_probability"],
         }
 
     prompt = (
@@ -322,8 +454,20 @@ def evaluate_applicant_ats_with_nvidia(candidate: CandidateProfile, job: JobPost
     )
     llm_data, provider = _try_llm_json(prompt, preferred_provider="nvidia")
     if llm_data and llm_data.get("ai_ats_note"):
-        return {"provider": provider, "ai_ats_note": str(llm_data["ai_ats_note"])}
-    return {"provider": "local-deterministic-ats", "ai_ats_note": base_match["summary"]}
+        return {
+            "provider": provider,
+            "ai_ats_note": str(llm_data["ai_ats_note"]),
+            "ats_verdict": fallback_verdict,
+            "ats_confidence": base_match["score"],
+            "shortlist_probability": base_match["score"],
+        }
+    return {
+        "provider": "local-deterministic-ats",
+        "ai_ats_note": base_match["summary"],
+        "ats_verdict": fallback_verdict,
+        "ats_confidence": base_match["score"],
+        "shortlist_probability": base_match["score"],
+    }
 
 
 def recommend_jobs_for_candidate(candidate: CandidateProfile, jobs: list[JobPosting]) -> list[dict]:
@@ -583,7 +727,7 @@ def ask_mawa_job_ai(
             f"Criteria: {job.qualification_criteria} | Deposit: INR {job.deposit_amount_inr} | "
             f"Response SLA: {job.response_buffer_hours}h | Description: {job.description[:600]}"
             if job
-            else "No specific job selected; answer about Jobbers interviews, resumes, and refundable escrow workflow."
+            else "No specific job selected; answer about HiringBond interviews, resumes, and refundable escrow workflow."
         )
         cand_ctx = (
             f"Candidate skills: {', '.join(candidate.skills or [])}; Experience: {candidate.experience_years} yrs"
@@ -594,7 +738,7 @@ def ask_mawa_job_ai(
             f"{m.get('role', 'user')}: {str(m.get('content', ''))[:160]}" for m in (chat_history or [])[-4:]
         )
         prompt = (
-            "You are Mawa AI, a crisp, helpful job & interview advisor on Jobbers. "
+            "You are Mawa AI, a crisp, helpful job & interview advisor on HiringBond. "
             "Return strict JSON with keys: answer (string, concise actionable response in 3-5 sentences), "
             "suggested_followups (array of 3 short follow-up questions the candidate can click).\n"
             f"{job_ctx}\n{cand_ctx}\nRecent chat: {history_ctx}\nQuestion: {question}"
